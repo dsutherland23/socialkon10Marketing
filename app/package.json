@@ -15,7 +15,9 @@
     "qa:intake": "node scripts/qa-intake.mjs",
     "qa:webconfig": "node scripts/qa-web-config.mjs",
     "qa:checkout": "node scripts/qa-checkout.mjs",
-    "qa:responsive": "node scripts/qa-responsive.mjs"
+    "qa:responsive": "node scripts/qa-responsive.mjs",
+    "rules:check": "node scripts/rules-check.mjs",
+    "rules:deploy": "node scripts/rules-deploy.mjs"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",

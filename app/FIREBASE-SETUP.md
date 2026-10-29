@@ -33,6 +33,25 @@ npm run build
 firebase deploy             # hosting + firestore rules + storage rules
 ```
 
+## 5. Keeping security rules in sync (important)
+
+The app **silently falls back to seed content** when a collection read is
+denied — stale deployed rules once made the whole public site (portfolio,
+catalog, templates) appear empty to every visitor while looking fine on the
+admin's machine. Two scripts prevent that class of failure:
+
+```bash
+npm run rules:check     # audit: local-vs-deployed drift + live anonymous probes
+npm run rules:deploy    # deploy rules, record the stamp, then re-verify
+```
+
+**Workflow after editing `firestore.rules` or `storage.rules`:** always run
+`npm run rules:deploy` — never edit rules in the Firebase console directly.
+`rules:check` exits non-zero (CI-friendly) if local rules were edited but not
+deployed, if any public collection stops being anonymously readable, or if
+any protected collection (orders, finance, leads…) becomes anonymously
+listable. The deploy stamp lives in `.rules-deploy-stamp.json`.
+
 ## What's wired
 
 | Area | Where | Notes |

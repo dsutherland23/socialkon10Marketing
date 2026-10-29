@@ -1,0 +1,7 @@
+{
+  "deployedAt": "2026-10-29T02:45:13.806Z",
+  "hashes": {
+    "firestore.rules": "b8a0c446c979bb00aa696ced5e3c220827ea006057643b2feaa64827153c843f",
+    "storage.rules": "8f6e07d5e4aa774baea0d36b486bc43e7bb0fb45f7835afc3007e42281fe031e"
+  }
+}
