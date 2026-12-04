@@ -1256,7 +1256,7 @@ function Orders() {
                   }`}
                 >
                   <span>📂</span>
-                  <span className="truncate">Vault ({current.files.length})</span>
+                  <span className="truncate">Vault ({(current.files || []).length})</span>
                 </button>
               </div>
 
@@ -1320,7 +1320,7 @@ function Orders() {
                     <div>
                       <h4 className="font-meta text-[10px] text-[var(--muted)] uppercase tracking-wider mb-2">Scope of Work</h4>
                       <div className="border border-[var(--line)] rounded-xl divide-y divide-[var(--line)] bg-[var(--bg)]">
-                        {current.items.map((it, idx) => (
+                        {(current.items || []).map((it, idx) => (
                           <div key={idx} className="p-3.5 flex items-center justify-between text-xs">
                             <div>
                               <p className="font-bold font-display uppercase">
@@ -1340,7 +1340,7 @@ function Orders() {
                                   )}
                                 </div>
                               )}
-                              {it.addons.length > 0 && (
+                              {Array.isArray(it.addons) && it.addons.length > 0 && (
                                 <p className="font-meta text-[9px] dept-accent mt-0.5">
                                   Add-ons: {it.addons.map((a) => a.name).join(" · ")}
                                 </p>
@@ -1554,7 +1554,7 @@ function Orders() {
                       </div>
                     </div>
 
-                    {current.files.length === 0 ? (
+                    {(current.files || []).length === 0 ? (
                       <div className="p-8 border border-dashed border-[var(--line)] text-center rounded-lg">
                         <span className="text-3xl block mb-2">📂</span>
                         <p className="font-display text-xs font-bold uppercase">No files attached to this order</p>
@@ -1564,7 +1564,7 @@ function Orders() {
                       </div>
                     ) : (
                       <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                        {current.files.map((file, i) => (
+                        {(current.files || []).map((file, i) => (
                           <AdminDeliverableItem key={`${file.name}-${i}`} file={file} orderId={current.id} onDelete={reload} />
                         ))}
                       </div>
@@ -1885,7 +1885,7 @@ function Leads() {
 
             {leadJourneySession.loading ? (
               <p className="font-meta text-[10px] text-[var(--muted)] py-8 text-center animate-pulse">Loading journey events…</p>
-            ) : leadJourneySession.events.length === 0 ? (
+            ) : !leadJourneySession.events?.length ? (
               <p className="font-meta text-[10px] text-[var(--muted)] py-6 text-center">No individual page events recorded for this session.</p>
             ) : (
               <div className="space-y-2 relative border-l border-[var(--line)] ml-3 pl-4">
@@ -2230,7 +2230,7 @@ function IntakeDetail({ intake, onDone }: { intake: IntakeRecord; onDone: () => 
           </>
         )}
 
-        {intake.assets.length > 0 && (
+        {Array.isArray(intake.assets) && intake.assets.length > 0 && (
           <>
             <span className={`${labelCls} mt-5`}>CLIENT FILES ({intake.assets.length})</span>
             <div className="border border-[var(--line)] px-4 py-3 mt-1 flex flex-col gap-1.5 rounded-xl">

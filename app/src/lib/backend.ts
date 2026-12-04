@@ -263,6 +263,12 @@ function normalizeOrder(id: string, data: Record<string, unknown>): OrderRecord 
   const rec: OrderRecord = {
     ...(data as unknown as OrderRecord),
     id,
+    items: Array.isArray(data.items)
+      ? (data.items as OrderRecord["items"]).map((it) => ({
+          ...it,
+          addons: Array.isArray(it?.addons) ? it.addons : [],
+        }))
+      : [],
     files: Array.isArray(data.files) ? (data.files as OrderRecord["files"]) : [],
     createdAt: tsToIso(data.createdAt) ?? "",
   };
