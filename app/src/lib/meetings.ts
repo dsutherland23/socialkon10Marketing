@@ -850,6 +850,7 @@ const MEETING_SUBCOLLECTIONS = [
 ] as const;
 
 export async function deleteMeeting(id: string): Promise<void> {
+  if (!id || typeof id !== "string") return;
   if (firebaseReady && db) {
     const firestore = db;
     const alphaKey = getAlphanumericRoomKey(id);
@@ -930,12 +931,18 @@ export async function getMeetingById(idOrRoomId: string): Promise<MeetingRecord 
 
       // 3. Direct doc by raw ID
       const snap3 = await getDoc(doc(db, "meetings", raw));
-      if (snap3.exists()) return snap3.data() as MeetingRecord;
+      if (snap3.exists()) {
+        const d3 = snap3.data() as MeetingRecord;
+        return { ...d3, id: d3.id || snap3.id, roomId: d3.roomId || d3.id || snap3.id };
+      }
 
       // 4. Scan all meetings in collection (handles legacy docs & format variations)
       const allSnap = await getDocs(collection(db, "meetings"));
       const found = allSnap.docs
-        .map((d) => d.data() as MeetingRecord)
+        .map((d) => {
+          const dm = d.data() as MeetingRecord;
+          return { ...dm, id: dm.id || d.id, roomId: dm.roomId || dm.id || d.id };
+        })
         .find((m) => {
           const mNorm = normalizeRoomCode(m.roomId || m.id || "");
           const mAlpha = getAlphanumericRoomKey(m.roomId || m.id || "");
@@ -975,11 +982,12 @@ export async function listAllMeetings(): Promise<MeetingRecord[]> {
       const snap = await getDocs(collection(db, "meetings"));
       const map = new Map<string, MeetingRecord>();
       snap.docs.forEach((d) => {
-        const data = d.data() as MeetingRecord;
-        const key = data.id || d.id;
+        const raw = d.data() as MeetingRecord;
+        const key = raw.id || d.id;
         if (!key) return;
+        const data: MeetingRecord = { ...raw, id: key, roomId: raw.roomId || key };
         const existing = map.get(key);
-        if (!existing || (data.updatedAt || "") > (existing.updatedAt || "") || d.id === data.id) {
+        if (!existing || (data.updatedAt || "") > (existing.updatedAt || "") || d.id === raw.id) {
           map.set(key, data);
         }
       });
@@ -1111,11 +1119,12 @@ export function subscribeAllMeetings(onUpdate: (meetings: MeetingRecord[]) => vo
       (snap) => {
         const map = new Map<string, MeetingRecord>();
         snap.docs.forEach((d) => {
-          const data = d.data() as MeetingRecord;
-          const key = data.id || d.id;
+          const raw = d.data() as MeetingRecord;
+          const key = raw.id || d.id;
           if (!key) return;
+          const data: MeetingRecord = { ...raw, id: key, roomId: raw.roomId || key };
           const existing = map.get(key);
-          if (!existing || (data.updatedAt || "") > (existing.updatedAt || "") || d.id === data.id) {
+          if (!existing || (data.updatedAt || "") > (existing.updatedAt || "") || d.id === raw.id) {
             map.set(key, data);
           }
         });
@@ -2500,7 +2509,10 @@ export async function listCallHistory(): Promise<CallHistoryRecord[]> {
     try {
       const q = query(collection(db, "call_history"), orderBy("startedAt", "desc"));
       const snap = await getDocs(q);
-      return snap.docs.map((d) => d.data() as CallHistoryRecord);
+      return snap.docs.map((d) => {
+        const raw = d.data() as CallHistoryRecord;
+        return { ...raw, id: raw.id || d.id };
+      });
     } catch (err) {
       console.warn("Firestore listCallHistory error:", err);
     }
@@ -2517,7 +2529,10 @@ export function subscribeCallHistory(onUpdate: (calls: CallHistoryRecord[]) => v
     return onSnapshot(
       q,
       (snap) => {
-        onUpdate(snap.docs.map((d) => d.data() as CallHistoryRecord));
+        onUpdate(snap.docs.map((d) => {
+          const raw = d.data() as CallHistoryRecord;
+          return { ...raw, id: raw.id || d.id };
+        }));
       },
       (err) => {
         console.warn("Call history subscribe notice:", err);
@@ -2542,6 +2557,7 @@ export function subscribeCallHistory(onUpdate: (calls: CallHistoryRecord[]) => v
 
 /** Delete a single call history record. */
 export async function deleteCallHistory(id: string): Promise<void> {
+  if (!id || typeof id !== "string") return;
   if (firebaseReady && db) {
     await deleteDoc(doc(db, "call_history", id));
   }
