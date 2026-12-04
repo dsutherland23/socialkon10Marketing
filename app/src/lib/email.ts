@@ -2,6 +2,7 @@ import { addDoc, collection } from "firebase/firestore";
 import { db, firebaseReady, ADMIN_EMAILS } from "./firebase";
 import { idbGet, idbSet } from "./backend";
 import { formatMoney } from "./data";
+import { escapeHtml, sanitizeHttpUrl, sanitizeEmailSubject } from "./security";
 
 /* ------------------------------------------------------------------
    TRANSACTIONAL EMAIL (PRD §65)
@@ -20,7 +21,10 @@ export type EmailType =
   | "admin_new_order"
   | "intake_received"
   | "admin_intake"
-  | "proposal_sent";
+  | "proposal_sent"
+  | "meeting_invitation"
+  | "meeting_rescheduled"
+  | "meeting_cancelled";
 
 export interface EmailPayload { to: string; subject: string; html: string; type: EmailType }
 
@@ -43,25 +47,27 @@ export const getEmailLog = (): Promise<EmailLogEntry[]> =>
   idbGet<EmailLogEntry[]>("sk-email-log").then((x) => x ?? []);
 
 export async function sendEmail(p: EmailPayload): Promise<void> {
+  const safeSubject = sanitizeEmailSubject(p.subject);
   let via = "local-log-only";
   if (firebaseReady && db) {
     try {
-      await addDoc(collection(db, "mail"), { to: p.to, message: { subject: p.subject, html: p.html } });
+      await addDoc(collection(db, "mail"), { to: p.to, type: p.type, message: { subject: safeSubject, html: p.html } });
       via = "firestore-mail-extension";
     } catch (err) {
       console.warn("Email queue write failed (logged locally):", err);
       via = "local-log-after-error";
     }
   }
-  await logEmail({ to: p.to, subject: p.subject, type: p.type, via });
+  await logEmail({ to: p.to, subject: safeSubject, type: p.type, via });
 }
 
 /* ---------------- templates (table-based, inline CSS — email-client safe) ---------------- */
 
 function shell(title: string, bodyHtml: string, cta?: { label: string; href: string }): string {
-  const btn = cta
+  const safeHref = cta ? sanitizeHttpUrl(cta.href) : "";
+  const btn = cta && safeHref !== "#"
     ? `<tr><td style="padding:28px 0 8px">
-         <a href="${cta.href}" style="background:#111111;color:#ffffff;text-decoration:none;font-family:Arial,sans-serif;font-size:12px;font-weight:bold;letter-spacing:2px;text-transform:uppercase;padding:14px 28px;display:inline-block">${cta.label}</a>
+         <a href="${safeHref}" style="background:#111111;color:#ffffff;text-decoration:none;font-family:Arial,sans-serif;font-size:12px;font-weight:bold;letter-spacing:2px;text-transform:uppercase;padding:14px 28px;display:inline-block">${escapeHtml(cta.label)}</a>
        </td></tr>`
     : "";
   return `<!DOCTYPE html><html><body style="margin:0;padding:0;background:#f4f2ee">
@@ -72,7 +78,7 @@ function shell(title: string, bodyHtml: string, cta?: { label: string; href: str
           <span style="font-family:Arial,sans-serif;font-size:13px;font-weight:bold;letter-spacing:3px;color:#ffffff">SOCIAL KON10</span>
         </td></tr>
         <tr><td style="padding:32px 28px;font-family:Arial,sans-serif;color:#222222">
-          <h1 style="font-size:20px;margin:0 0 16px;letter-spacing:0.5px">${title}</h1>
+          <h1 style="font-size:20px;margin:0 0 16px;letter-spacing:0.5px">${escapeHtml(title)}</h1>
           <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td style="font-size:14px;line-height:1.65;color:#333333">${bodyHtml}</td></tr>
           ${btn}
           </table>
@@ -89,7 +95,7 @@ function shell(title: string, bodyHtml: string, cta?: { label: string; href: str
 
 const itemRows = (items: { name: string; price?: number }[]): string =>
   items.map((i) => `<tr>
-    <td style="padding:8px 0;border-bottom:1px solid #eee;font-size:13px">${i.name}</td>
+    <td style="padding:8px 0;border-bottom:1px solid #eee;font-size:13px">${escapeHtml(i.name)}</td>
     ${i.price !== undefined ? `<td align="right" style="padding:8px 0;border-bottom:1px solid #eee;font-size:13px">${formatMoney(i.price, "USD")}</td>` : ""}
   </tr>`).join("");
 
@@ -99,19 +105,21 @@ export function orderConfirmationEmail(args: {
   to: string; name: string; orderId: string;
   items: { name: string; price?: number }[]; total: number; portalUrl?: string;
 }): EmailPayload {
+  const safeName = escapeHtml(args.name || "there");
+  const safeOrderId = escapeHtml(args.orderId);
   const body = `
-    <p>Hi ${args.name || "there"},</p>
+    <p>Hi ${safeName},</p>
     <p>Payment received — thank you. Your order is confirmed and in the studio queue.</p>
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:16px 0">
       ${itemRows(args.items)}
       <tr><td style="padding:10px 0;font-size:14px;font-weight:bold">Total paid</td>
           <td align="right" style="padding:10px 0;font-size:14px;font-weight:bold">${formatMoney(args.total, "USD")}</td></tr>
     </table>
-    <p style="font-size:13px;color:#555">Order reference: <strong>${args.orderId}</strong></p>
+    <p style="font-size:13px;color:#555">Order reference: <strong>${safeOrderId}</strong></p>
     <p>Track progress, files and next steps anytime in your client portal.</p>`;
   return {
     to: args.to,
-    subject: `Order confirmed — ${args.orderId}`,
+    subject: sanitizeEmailSubject(`Order confirmed — ${args.orderId}`),
     html: shell("Order confirmed.", body, args.portalUrl ? { label: "Open your portal", href: args.portalUrl } : undefined),
     type: "order_confirmation",
   };
@@ -124,19 +132,21 @@ export function orderRequestConfirmationEmail(args: {
   items: { name: string; price?: number }[];
   total: number; currency?: string; quoteRequired?: boolean; portalUrl?: string;
 }): EmailPayload {
+  const safeName = escapeHtml(args.name || "there");
+  const safeRef = escapeHtml(args.reference);
   const totalRow = args.quoteRequired
     ? `<tr><td style="padding:10px 0;font-size:14px;font-weight:bold">Estimated total</td>
          <td align="right" style="padding:10px 0;font-size:14px;font-weight:bold">${formatMoney(args.total, "USD")} (estimate)</td></tr>`
     : `<tr><td style="padding:10px 0;font-size:14px;font-weight:bold">Total</td>
          <td align="right" style="padding:10px 0;font-size:14px;font-weight:bold">${formatMoney(args.total, "USD")}</td></tr>`;
   const body = `
-    <p>Hi ${args.name || "there"},</p>
+    <p>Hi ${safeName},</p>
     <p>Your order request has been received — thank you. <strong>No payment has been collected.</strong></p>
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:16px 0">
       ${itemRows(args.items)}
       ${totalRow}
     </table>
-    <p style="font-size:13px;color:#555">Order reference: <strong>${args.reference}</strong></p>
+    <p style="font-size:13px;color:#555">Order reference: <strong>${safeRef}</strong></p>
     ${args.quoteRequired ? `<p style="border-left:3px solid #d97706;padding:10px 14px;background:#fffbeb;font-size:13px">Your request includes custom-quoted work — the total above is an estimate. The studio will confirm final pricing with you before anything is charged.</p>` : ""}
     <p>What happens next:</p>
     <ol style="padding-left:18px;font-size:14px;line-height:1.8">
@@ -147,7 +157,7 @@ export function orderRequestConfirmationEmail(args: {
     <p>Questions? Just reply to this email and quote your reference.</p>`;
   return {
     to: args.to,
-    subject: `Order request received — ${args.reference}`,
+    subject: sanitizeEmailSubject(`Order request received — ${args.reference}`),
     html: shell("Your order request has been received!", body, args.portalUrl ? { label: "Track your request", href: args.portalUrl } : undefined),
     type: "order_request_confirmation",
   };
@@ -161,9 +171,11 @@ export function adminNewOrderEmail(args: {
   checkoutMethod?: "order_request" | "online_payment"; quoteRequired?: boolean; reference?: string;
 }): EmailPayload {
   const isRequest = args.checkoutMethod === "order_request";
-  const refLine = args.reference ?? args.orderId;
+  const refLine = escapeHtml(args.reference ?? args.orderId);
+  const safeName = escapeHtml(args.name);
+  const safeEmail = escapeHtml(args.email);
   const body = `
-    <p><strong>${args.name}</strong> (${args.email}) ${isRequest ? "submitted an <strong>order request</strong> — no payment collected" : "just placed an order"}.</p>
+    <p><strong>${safeName}</strong> (${safeEmail}) ${isRequest ? "submitted an <strong>order request</strong> — no payment collected" : "just placed an order"}.</p>
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:16px 0">
       ${itemRows(args.items)}
       <tr><td style="padding:10px 0;font-size:14px;font-weight:bold">${args.quoteRequired ? "Estimated total" : "Total"}</td>
@@ -172,7 +184,7 @@ export function adminNewOrderEmail(args: {
     <p style="font-size:13px;color:#555">Reference: ${refLine} · ${isRequest ? "UNPAID — review and contact the customer" : "Online payment"}</p>`;
   return {
     to: STUDIO_EMAIL,
-    subject: `${isRequest ? "📋 New order request" : "🛒 New order"} — ${formatMoney(args.total, "USD")} · ${args.name}`,
+    subject: sanitizeEmailSubject(`${isRequest ? "📋 New order request" : "🛒 New order"} — ${formatMoney(args.total, "USD")} · ${args.name}`),
     html: shell(isRequest ? "New order request received." : "New order received.", body, args.adminUrl ? { label: "Open Studio Admin", href: args.adminUrl } : undefined),
     type: "admin_new_order",
   };
@@ -184,9 +196,13 @@ export function intakeReceivedEmail(args: {
   to: string; name: string; packageName: string; intakeId: string; portalUrl?: string;
   scopeShift?: { direction: string; summary: string; difference: number };
 }): EmailPayload {
+  const safeName = escapeHtml(args.name || "there");
+  const safePackage = escapeHtml(args.packageName);
+  const safeIntakeId = escapeHtml(args.intakeId);
+  const safeShiftSummary = args.scopeShift ? escapeHtml(args.scopeShift.summary) : "";
   const shiftBlock = args.scopeShift?.direction === "upgrade" ? `
     <p style="border-left:3px solid #d97706;padding:10px 14px;background:#fffbeb;font-size:13px">
-      <strong>Scope upgrade noted:</strong> your brief scopes to ${args.scopeShift.summary}.
+      <strong>Scope upgrade noted:</strong> your brief scopes to ${safeShiftSummary}.
       Your payment is credited in full — the studio will send a proposal for the
       <strong>${formatMoney(args.scopeShift.difference, "USD")}</strong> difference before any work begins. Nothing is charged without your approval.
     </p>` : args.scopeShift?.direction === "downgrade" ? `
@@ -194,8 +210,8 @@ export function intakeReceivedEmail(args: {
       Your paid package already covers this scope — the studio will confirm added value or a credit in your proposal.
     </p>` : "";
   const body = `
-    <p>Hi ${args.name || "there"},</p>
-    <p>Your <strong>${args.packageName}</strong> project brief and signed agreement are with the studio — thank you.</p>
+    <p>Hi ${safeName},</p>
+    <p>Your <strong>${safePackage}</strong> project brief and signed agreement are with the studio — thank you.</p>
     ${shiftBlock}
     <p>What happens next:</p>
     <ol style="padding-left:18px;font-size:14px;line-height:1.8">
@@ -203,11 +219,11 @@ export function intakeReceivedEmail(args: {
       <li>You receive the final proposal / confirmation</li>
       <li>Kickoff call scheduled — the build begins</li>
     </ol>
-    <p style="font-size:13px;color:#555">Brief reference: <strong>${args.intakeId}</strong></p>
+    <p style="font-size:13px;color:#555">Brief reference: <strong>${safeIntakeId}</strong></p>
     <p>Your signed agreement is stored in your portal — you can view it anytime.</p>`;
   return {
     to: args.to,
-    subject: `Project brief received — ${args.packageName}`,
+    subject: sanitizeEmailSubject(`Project brief received — ${args.packageName}`),
     html: shell("Brief received. Agreement signed.", body, args.portalUrl ? { label: "View your brief", href: args.portalUrl } : undefined),
     type: "intake_received",
   };
@@ -220,22 +236,29 @@ export function adminIntakeEmail(args: {
   oneTime: number; monthly: number; leadScore: number; leadCategory: string; intakeId: string; adminUrl?: string;
   scopeShift?: { direction: string; summary: string; difference: number };
 }): EmailPayload {
+  const safeBiz = escapeHtml(args.business || args.contact);
+  const safeContact = escapeHtml(args.contact);
+  const safeEmail = escapeHtml(args.email);
+  const safePackage = escapeHtml(args.packageName);
+  const safeType = escapeHtml(args.websiteType);
+  const safeCat = escapeHtml(args.leadCategory);
+  const safeIntakeId = escapeHtml(args.intakeId);
   const shiftRow = args.scopeShift
-    ? `<tr><td style="padding:6px 0;border-bottom:1px solid #eee;color:#777">⚠ Scope shift</td><td align="right" style="padding:6px 0;border-bottom:1px solid #eee"><strong>${args.scopeShift.summary}${args.scopeShift.direction === "upgrade" ? ` (+${formatMoney(args.scopeShift.difference, "USD")})` : args.scopeShift.direction === "downgrade" ? " — REVIEW credit/value" : " — custom quote"}</strong></td></tr>`
+    ? `<tr><td style="padding:6px 0;border-bottom:1px solid #eee;color:#777">⚠ Scope shift</td><td align="right" style="padding:6px 0;border-bottom:1px solid #eee"><strong>${escapeHtml(args.scopeShift.summary)}${args.scopeShift.direction === "upgrade" ? ` (+${formatMoney(args.scopeShift.difference, "USD")})` : args.scopeShift.direction === "downgrade" ? " — REVIEW credit/value" : " — custom quote"}</strong></td></tr>`
     : "";
   const body = `
-    <p><strong>${args.business || args.contact}</strong> (${args.contact} · ${args.email}) signed a website brief.</p>
+    <p><strong>${safeBiz}</strong> (${safeContact} · ${safeEmail}) signed a website brief.</p>
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:16px 0;font-size:13px">
-      <tr><td style="padding:6px 0;border-bottom:1px solid #eee;color:#777">Package</td><td align="right" style="padding:6px 0;border-bottom:1px solid #eee">${args.packageName}</td></tr>
-      <tr><td style="padding:6px 0;border-bottom:1px solid #eee;color:#777">Website type</td><td align="right" style="padding:6px 0;border-bottom:1px solid #eee">${args.websiteType}</td></tr>
+      <tr><td style="padding:6px 0;border-bottom:1px solid #eee;color:#777">Package</td><td align="right" style="padding:6px 0;border-bottom:1px solid #eee">${safePackage}</td></tr>
+      <tr><td style="padding:6px 0;border-bottom:1px solid #eee;color:#777">Website type</td><td align="right" style="padding:6px 0;border-bottom:1px solid #eee">${safeType}</td></tr>
       ${shiftRow}
       <tr><td style="padding:6px 0;border-bottom:1px solid #eee;color:#777">Estimate</td><td align="right" style="padding:6px 0;border-bottom:1px solid #eee">${formatMoney(args.oneTime, "USD")}${args.monthly > 0 ? ` + ${formatMoney(args.monthly, "USD")}/mo` : ""}</td></tr>
-      <tr><td style="padding:6px 0;color:#777">Lead score</td><td align="right" style="padding:6px 0"><strong>${args.leadScore} · ${args.leadCategory}</strong></td></tr>
+      <tr><td style="padding:6px 0;color:#777">Lead score</td><td align="right" style="padding:6px 0"><strong>${args.leadScore} · ${safeCat}</strong></td></tr>
     </table>
-    <p style="font-size:13px;color:#555">Brief: ${args.intakeId} — review the scope and send the proposal.</p>`;
+    <p style="font-size:13px;color:#555">Brief: ${safeIntakeId} — review the scope and send the proposal.</p>`;
   return {
     to: STUDIO_EMAIL,
-    subject: `📝 Signed brief — ${args.business || args.contact} · ${formatMoney(args.oneTime, "USD")}${args.scopeShift?.direction === "upgrade" ? " · ⚠ SCOPE SHIFT" : ""}`,
+    subject: sanitizeEmailSubject(`📝 Signed brief — ${args.business || args.contact} · ${formatMoney(args.oneTime, "USD")}${args.scopeShift?.direction === "upgrade" ? " · ⚠ SCOPE SHIFT" : ""}`),
     html: shell("New signed website brief.", body, args.adminUrl ? { label: "Review in Intakes", href: args.adminUrl } : undefined),
     type: "admin_intake",
   };
@@ -246,19 +269,140 @@ export function adminIntakeEmail(args: {
 export function proposalEmail(args: {
   to: string; name: string; description: string; amount: number; orderId: string; portalUrl?: string;
 }): EmailPayload {
+  const safeName = escapeHtml(args.name || "there");
+  const safeDesc = escapeHtml(args.description);
+  const safeOrderId = escapeHtml(args.orderId);
   const body = `
-    <p>Hi ${args.name || "there"},</p>
+    <p>Hi ${safeName},</p>
     <p>Great news — the studio reviewed your signed brief and your final proposal is ready:</p>
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:16px 0">
-      <tr><td style="padding:8px 0;border-bottom:1px solid #eee;font-size:13px">${args.description}</td>
+      <tr><td style="padding:8px 0;border-bottom:1px solid #eee;font-size:13px">${safeDesc}</td>
           <td align="right" style="padding:8px 0;border-bottom:1px solid #eee;font-size:13px;font-weight:bold">${formatMoney(args.amount, "USD")}</td></tr>
     </table>
     <p>It's payable right now in your client portal — once payment lands, your project moves straight into production.</p>
-    <p style="font-size:13px;color:#555">Reference: <strong>${args.orderId}</strong></p>`;
+    <p style="font-size:13px;color:#555">Reference: <strong>${safeOrderId}</strong></p>`;
   return {
     to: args.to,
-    subject: `Your proposal is ready — ${formatMoney(args.amount, "USD")}`,
+    subject: sanitizeEmailSubject(`Your proposal is ready — ${formatMoney(args.amount, "USD")}`),
     html: shell("Your final proposal is ready.", body, args.portalUrl ? { label: "Pay in your portal", href: args.portalUrl } : undefined),
     type: "proposal_sent",
+  };
+}
+
+/* ---------------- meeting communications (scheduled / rescheduled / cancelled) ---------------- */
+
+function escHtml(v: string): string {
+  return (v || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatMeetingWhen(isoStr: string, timezone: string): string {
+  try {
+    const dt = new Date(isoStr);
+    const d = dt.toLocaleDateString("en-US", {
+      weekday: "long",
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+      timeZone: timezone || undefined,
+    });
+    const t = dt.toLocaleTimeString("en-US", {
+      hour: "numeric",
+      minute: "2-digit",
+      timeZone: timezone || undefined,
+    });
+    return `${d} at ${t} (${timezone || "UTC"})`;
+  } catch {
+    return new Date(isoStr).toUTCString();
+  }
+}
+
+export function meetingInvitationEmail(args: {
+  to: string;
+  recipientName?: string;
+  title: string;
+  description?: string;
+  scheduledStart: string;
+  durationMinutes: number;
+  timezone: string;
+  roomId: string;
+  passcode?: string;
+  hostName: string;
+  joinUrl: string;
+}): EmailPayload {
+  const when = formatMeetingWhen(args.scheduledStart, args.timezone);
+  const body = `
+    <p>Hi ${escHtml(args.recipientName || "there")},</p>
+    <p><strong>${escHtml(args.hostName)}</strong> invited you to a studio session: <strong>${escHtml(args.title)}</strong>.</p>
+    ${args.description ? `<p style="font-size:13px;color:#555">${escHtml(args.description)}</p>` : ""}
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:16px 0;font-size:13px">
+      <tr><td style="padding:6px 0;border-bottom:1px solid #eee;color:#777">When</td><td align="right" style="padding:6px 0;border-bottom:1px solid #eee"><strong>${escHtml(when)}</strong></td></tr>
+      <tr><td style="padding:6px 0;border-bottom:1px solid #eee;color:#777">Duration</td><td align="right" style="padding:6px 0;border-bottom:1px solid #eee">${args.durationMinutes} minutes</td></tr>
+      <tr><td style="padding:6px 0;border-bottom:1px solid #eee;color:#777">Room Code</td><td align="right" style="padding:6px 0;border-bottom:1px solid #eee"><code>${escHtml(args.roomId)}</code></td></tr>
+      ${args.passcode ? `<tr><td style="padding:6px 0;color:#777">Passcode PIN</td><td align="right" style="padding:6px 0"><strong>${escHtml(args.passcode)}</strong></td></tr>` : ""}
+    </table>
+    <p style="font-size:13px;color:#555">You can join directly from your browser using the button below — no app download required.</p>`;
+  return {
+    to: args.to,
+    subject: `Meeting Invitation: ${args.title}`,
+    html: shell("Studio session scheduled.", body, { label: "Join Meeting Room", href: args.joinUrl }),
+    type: "meeting_invitation",
+  };
+}
+
+export function meetingRescheduledEmail(args: {
+  to: string;
+  recipientName?: string;
+  title: string;
+  description?: string;
+  scheduledStart: string;
+  durationMinutes: number;
+  timezone: string;
+  roomId: string;
+  passcode?: string;
+  hostName: string;
+  joinUrl: string;
+}): EmailPayload {
+  const when = formatMeetingWhen(args.scheduledStart, args.timezone);
+  const body = `
+    <p>Hi ${escHtml(args.recipientName || "there")},</p>
+    <p>Your studio meeting <strong>${escHtml(args.title)}</strong> with ${escHtml(args.hostName)} has been updated.</p>
+    ${args.description ? `<p style="font-size:13px;color:#555">${escHtml(args.description)}</p>` : ""}
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:16px 0;font-size:13px">
+      <tr><td style="padding:6px 0;border-bottom:1px solid #eee;color:#777">New Time</td><td align="right" style="padding:6px 0;border-bottom:1px solid #eee"><strong>${escHtml(when)}</strong></td></tr>
+      <tr><td style="padding:6px 0;border-bottom:1px solid #eee;color:#777">Duration</td><td align="right" style="padding:6px 0;border-bottom:1px solid #eee">${args.durationMinutes} minutes</td></tr>
+      <tr><td style="padding:6px 0;border-bottom:1px solid #eee;color:#777">Room Code</td><td align="right" style="padding:6px 0;border-bottom:1px solid #eee"><code>${escHtml(args.roomId)}</code></td></tr>
+      ${args.passcode ? `<tr><td style="padding:6px 0;color:#777">Passcode PIN</td><td align="right" style="padding:6px 0"><strong>${escHtml(args.passcode)}</strong></td></tr>` : ""}
+    </table>`;
+  return {
+    to: args.to,
+    subject: `Updated Time: ${args.title}`,
+    html: shell("Meeting rescheduled.", body, { label: "View Meeting Room", href: args.joinUrl }),
+    type: "meeting_rescheduled",
+  };
+}
+
+export function meetingCancelledEmail(args: {
+  to: string;
+  recipientName?: string;
+  title: string;
+  scheduledStart: string;
+  timezone: string;
+  hostName: string;
+  portalUrl?: string;
+}): EmailPayload {
+  const when = formatMeetingWhen(args.scheduledStart, args.timezone);
+  const body = `
+    <p>Hi ${escHtml(args.recipientName || "there")},</p>
+    <p>The studio session <strong>${escHtml(args.title)}</strong> originally scheduled for <strong>${escHtml(when)}</strong> with ${escHtml(args.hostName)} has been cancelled.</p>
+    <p>If you'd like to book a new time, just reply to this email or message us in your client portal.</p>`;
+  return {
+    to: args.to,
+    subject: `Cancelled: ${args.title}`,
+    html: shell("Meeting cancelled.", body, args.portalUrl ? { label: "Open Client Portal", href: args.portalUrl } : undefined),
+    type: "meeting_cancelled",
   };
 }

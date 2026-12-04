@@ -12,6 +12,7 @@ import { useEffect, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import { getPaymentLink } from "../lib/phase2";
 import { effectiveStatus, type PaymentLink } from "../lib/payment-links";
+import { isSafeExternalPaymentUrl } from "../lib/security";
 
 export default function PayLink() {
   const { id } = useParams<{ id: string }>();
@@ -62,17 +63,33 @@ export default function PayLink() {
     case "draft":
       // Internal placeholder — never expose a usable payment surface.
       return shell("🕓", "Payment not yet available", <>Online payment for {ref} ({amount}) is not active yet. The studio will notify you when it is — no action is needed right now.</>);
-    case "active":
+    case "active": {
       // Future: redirect to the provider-hosted checkout session.
+      const safeCheckoutUrl = isSafeExternalPaymentUrl(link.providerSessionRef);
       return shell("💳", "Continue to secure payment", <>
         Amount due: <strong>{amount}</strong>{ref && <> for {ref}</>}.<br /><br />
         You will be redirected to the payment provider's hosted checkout. SocialKon10 never sees or stores card details.
-        {link.providerSessionRef && (
+        {link.providerSessionRef && safeCheckoutUrl && (
           <>
             <br /><br />
-            <a href={link.providerSessionRef} className="btn btn-dept text-xs px-5 py-2.5 inline-block">Continue to payment →</a>
+            <a
+              href={link.providerSessionRef}
+              rel="noopener noreferrer"
+              className="btn btn-dept text-xs px-5 py-2.5 inline-block"
+            >
+              Continue to payment →
+            </a>
+          </>
+        )}
+        {link.providerSessionRef && !safeCheckoutUrl && (
+          <>
+            <br /><br />
+            <span className="text-red-500 font-medium">
+              This payment session URL could not be verified. Please contact the studio.
+            </span>
           </>
         )}
       </>);
+    }
   }
 }

@@ -4,9 +4,10 @@ import { defineConfig } from "vite"
 import { inspectAttr } from 'kimi-plugin-inspect-react'
 
 // https://vite.dev/config/
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   base: '/',
-  plugins: [inspectAttr(), react()],
+  // Never emit React component source-file/line inspector attributes in production builds
+  plugins: [...(mode === 'development' ? [inspectAttr()] : []), react()],
   server: {
     port: 3000,
   },
@@ -16,6 +17,7 @@ export default defineConfig({
     },
   },
   build: {
+    sourcemap: false,
     rollupOptions: {
       output: {
         manualChunks: {
@@ -25,4 +27,4 @@ export default defineConfig({
       },
     },
   },
-});
+}));

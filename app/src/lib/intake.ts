@@ -879,9 +879,9 @@ export async function deleteIntakes(ids: string[]): Promise<void> {
   window.dispatchEvent(new CustomEvent("sk-intake-updated"));
 }
 
-/** Claim guest intakes (placed before sign-up) by email — mirrors claimOrders. */
+/** Claim guest intakes (placed before sign-up) by verified email — mirrors claimOrders. */
 export async function claimIntakes(user: User): Promise<number> {
-  if (!firebaseReady || !db || !user.email) return 0;
+  if (!firebaseReady || !db || !user.email || !user.emailVerified) return 0;
   try {
     const q = query(collection(db, "intakes"), where("email", "==", user.email), where("uid", "==", null));
     const snap = await getDocs(q);

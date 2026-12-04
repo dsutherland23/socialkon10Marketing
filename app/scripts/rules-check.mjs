@@ -94,6 +94,9 @@ const PUBLIC = [
 // Collections that must NEVER be anonymously listable (PII / money / private).
 const PROTECTED_LIST = [
   'orders', 'leads', 'mail', 'profiles', 'orderRefs',
+  'intakes', 'customerDesigns', 'userUploads', 'downloadRecords', 'designAudit',
+  'docAccess', 'paymentLinks',
+  'meetings', 'call_history',
   'financePayments', 'financeTaxRates', 'financeDocSequences', 'financeClients', 'financeAuditLog', 'financeDocuments',
   'analytics_sessions', 'analytics_events', 'analytics_page_views',
 ];

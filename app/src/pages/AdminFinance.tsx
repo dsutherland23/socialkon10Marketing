@@ -1370,6 +1370,9 @@ interface LineItemRowProps {
 }
 
 function LineItemRow({ item, onChange, onRemove }: LineItemRowProps) {
+  const [focusedField, setFocusedField] = useState<"qty" | "price" | "disc" | null>(null);
+  const [draftVal, setDraftVal] = useState("");
+
   const update = (patch: Partial<FinLineItem>) => {
     const next = { ...item, ...patch };
     next.lineTotalCents = calcLineItem(next);
@@ -1397,8 +1400,24 @@ function LineItemRow({ item, onChange, onRemove }: LineItemRowProps) {
           <input
             type="number" min="1" step="1"
             className={inputCls}
-            value={item.qty}
-            onChange={(e) => update({ qty: Math.max(1, parseInt(e.target.value) || 1) })}
+            value={focusedField === "qty" ? draftVal : String(item.qty)}
+            onFocus={() => {
+              setFocusedField("qty");
+              setDraftVal(String(item.qty));
+            }}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setDraftVal(raw);
+              const parsed = parseInt(raw, 10);
+              if (!Number.isNaN(parsed) && parsed >= 1) {
+                update({ qty: parsed });
+              }
+            }}
+            onBlur={() => {
+              const parsed = parseInt(draftVal, 10);
+              update({ qty: !Number.isNaN(parsed) && parsed >= 1 ? parsed : 1 });
+              setFocusedField(null);
+            }}
           />
         </div>
         {/* Unit Price */}
@@ -1406,8 +1425,17 @@ function LineItemRow({ item, onChange, onRemove }: LineItemRowProps) {
           <label className={labelCls}>Price ($)</label>
           <input
             className={inputCls}
-            value={(item.unitPriceCents / 100).toFixed(2)}
-            onChange={(e) => update({ unitPriceCents: parseDollarsToCents(e.target.value) })}
+            value={focusedField === "price" ? draftVal : (item.unitPriceCents / 100).toFixed(2)}
+            onFocus={() => {
+              setFocusedField("price");
+              setDraftVal(item.unitPriceCents > 0 ? String(item.unitPriceCents / 100) : "");
+            }}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setDraftVal(raw);
+              update({ unitPriceCents: raw.trim() === "" ? 0 : parseDollarsToCents(raw) });
+            }}
+            onBlur={() => setFocusedField(null)}
             placeholder="0.00"
           />
         </div>
@@ -1417,8 +1445,25 @@ function LineItemRow({ item, onChange, onRemove }: LineItemRowProps) {
           <input
             type="number" min="0" max="100" step="1"
             className={inputCls}
-            value={item.discountPct}
-            onChange={(e) => update({ discountPct: Math.min(100, Math.max(0, parseFloat(e.target.value) || 0)) })}
+            value={focusedField === "disc" ? draftVal : String(item.discountPct)}
+            onFocus={() => {
+              setFocusedField("disc");
+              setDraftVal(item.discountPct > 0 ? String(item.discountPct) : "");
+            }}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setDraftVal(raw);
+              if (raw.trim() === "") {
+                update({ discountPct: 0 });
+              } else {
+                const parsed = parseFloat(raw);
+                if (!Number.isNaN(parsed)) {
+                  update({ discountPct: Math.min(100, Math.max(0, parsed)) });
+                }
+              }
+            }}
+            onBlur={() => setFocusedField(null)}
+            placeholder="0"
           />
         </div>
         {/* Line Total */}
@@ -1663,6 +1708,7 @@ function DocEditor({ initial, clients, taxRates, services, profile, actor, onSav
   const [dueDate, setDueDate] = useState(initial?.dueDate ?? addDays(today(), 14));
   const [items, setItems] = useState<FinLineItem[]>(initial?.items ?? []);
   const [taxRatePct, setTaxRatePct] = useState(initial?.taxRatePercent ?? defaultTax);
+  const [taxRateDraft, setTaxRateDraft] = useState<string | null>(null);
   const [notes, setNotes] = useState(initial?.notes ?? profile.bankingDetails);
   const [terms, setTerms] = useState(initial?.terms ?? profile.defaultTerms);
   const [internalNotes, setInternalNotes] = useState(initial?.internalNotes ?? "");
@@ -2068,8 +2114,22 @@ function DocEditor({ initial, clients, taxRates, services, profile, actor, onSav
                 <input
                   type="number" min="0" max="100" step="0.1"
                   className={`${inputCls} flex-1`}
-                  value={taxRatePct}
-                  onChange={(e) => setTaxRatePct(parseFloat(e.target.value) || 0)}
+                  value={taxRateDraft !== null ? taxRateDraft : String(taxRatePct)}
+                  onFocus={() => setTaxRateDraft(taxRatePct > 0 ? String(taxRatePct) : "")}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setTaxRateDraft(raw);
+                    if (raw.trim() === "") {
+                      setTaxRatePct(0);
+                    } else {
+                      const parsed = parseFloat(raw);
+                      if (!Number.isNaN(parsed)) {
+                        setTaxRatePct(Math.min(100, Math.max(0, parsed)));
+                      }
+                    }
+                  }}
+                  onBlur={() => setTaxRateDraft(null)}
+                  placeholder="0"
                 />
                 {taxRates.filter((t) => t.active).length > 0 && (
                   <select

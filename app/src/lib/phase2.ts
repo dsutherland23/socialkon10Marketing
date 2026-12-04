@@ -65,6 +65,39 @@ export async function listCommEvents(orderId: string): Promise<CommEvent[]> {
   return local;
 }
 
+export interface EnrichedCommEvent extends CommEvent {
+  orderReference?: string;
+  clientName?: string;
+}
+
+/** Aggregate communication events across recent orders + local demo log, newest first. */
+export async function listAllCommEvents(orders: OrderRecord[]): Promise<EnrichedCommEvent[]> {
+  const recentOrders = orders.slice(0, 25);
+  const perOrder = await Promise.all(
+    recentOrders.map(async (o) => {
+      const evs = await listCommEvents(o.id);
+      return evs.map((ev) => ({
+        ...ev,
+        orderReference: o.reference || o.id,
+        clientName: o.name,
+      }));
+    })
+  );
+  const localAll = ((await idbGet<CommEvent[]>(LOCAL_EVENTS_KEY)) ?? []).map((ev) => ({
+    ...ev,
+    orderReference: ev.orderId,
+  }));
+
+  const map = new Map<string, EnrichedCommEvent>();
+  for (const list of [...perOrder, localAll]) {
+    for (const ev of list) {
+      const key = ev.id || `${ev.orderId}_${ev.at}_${ev.templateId}`;
+      if (!map.has(key)) map.set(key, ev);
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => b.at.localeCompare(a.at));
+}
+
 /* ═══════════════════════════ PAYMENT LINKS ═════════════════════════════ */
 
 const LOCAL_LINKS_KEY = "sk-payment-links";

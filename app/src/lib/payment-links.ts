@@ -48,12 +48,14 @@ export interface PaymentLink {
   revokeReason?: string;
 }
 
+import { cryptoRandomFloat } from "./security";
+
 const ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
 
 /** Unguessable link ID — the ID itself is the access credential. */
-export function generatePaymentLinkId(rand: () => number = Math.random): string {
+export function generatePaymentLinkId(rand: () => number = cryptoRandomFloat): string {
   let s = "";
-  for (let i = 0; i < 24; i++) s += ALPHABET[Math.floor(rand() * ALPHABET.length)];
+  for (let i = 0; i < 24; i++) s += ALPHABET[Math.floor(rand() * ALPHABET.length) % ALPHABET.length];
   return `pl_${s}`;
 }
 

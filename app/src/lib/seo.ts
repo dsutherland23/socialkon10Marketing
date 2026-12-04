@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { initTracking, trackEvent } from "./analytics";
+import { hasConsent, initTracking, trackEvent } from "./analytics";
 
 const SITE = "https://socialkon10.com";
 
@@ -93,19 +93,19 @@ export const faqLd = (faqs: { q: string; a: string }[]) => ({
   })),
 });
 
-/**
- * Analytics bootstrap (PRD §60) — loads GA4 and/or Meta Pixel only when
- * IDs are configured via env. No IDs, no third-party scripts.
- * Also initializes the first-party tracking SDK.
- */
-export function initAnalytics() {
+let gaBooted = false;
+let pixelBooted = false;
+let consentListenerAttached = false;
+
+function bootThirdPartyPixels() {
   const gaId = import.meta.env.VITE_GA_ID as string | undefined;
   const pixelId = import.meta.env.VITE_META_PIXEL_ID as string | undefined;
 
-  if (gaId) {
+  if (gaId && !gaBooted && hasConsent("analytics")) {
+    gaBooted = true;
     const s = document.createElement("script");
     s.async = true;
-    s.src = `https://www.googletagmanager.com/gtag/js?id=${gaId}`;
+    s.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(gaId)}`;
     document.head.appendChild(s);
     const w = window as any;
     w.dataLayer = w.dataLayer || [];
@@ -114,7 +114,8 @@ export function initAnalytics() {
     w.gtag("config", gaId);
   }
 
-  if (pixelId) {
+  if (pixelId && !pixelBooted && hasConsent("advertising")) {
+    pixelBooted = true;
     const w = window as any;
     if (!w.fbq) {
       const n: any = (w.fbq = function fbq() { n.queue ? n.queue.push(arguments) : n.callMethod?.apply(n, arguments); });
@@ -126,6 +127,20 @@ export function initAnalytics() {
       w.fbq("init", pixelId);
       w.fbq("track", "PageView");
     }
+  }
+}
+
+/**
+ * Analytics bootstrap (PRD §60) — loads GA4 and/or Meta Pixel only when
+ * IDs are configured via env AND explicit consent was granted.
+ * Also initializes the first-party tracking SDK.
+ */
+export function initAnalytics() {
+  bootThirdPartyPixels();
+
+  if (typeof window !== "undefined" && !consentListenerAttached) {
+    consentListenerAttached = true;
+    window.addEventListener("sk-consent-changed", () => bootThirdPartyPixels());
   }
 
   // Initialize first-party tracking SDK (non-blocking)

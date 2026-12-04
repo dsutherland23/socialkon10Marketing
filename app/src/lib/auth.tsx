@@ -54,7 +54,8 @@ const AuthCtx = createContext<AuthState>({
 
 const errMsg = (e: unknown): string => {
   const code = (e as { code?: string })?.code ?? "";
-  if (code.includes("invalid-credential") || code.includes("wrong-password")) return "Email or password is incorrect.";
+  if (code.includes("invalid-credential") || code.includes("wrong-password") || code.includes("user-not-found")) return "Email or password is incorrect.";
+  if (code.includes("user-disabled")) return "This account has been disabled. Please contact the studio.";
   if (code.includes("email-already-in-use")) return "That email already has an account — sign in instead.";
   if (code.includes("weak-password")) return "Password needs at least 6 characters.";
   if (code.includes("invalid-email")) return "That email address isn't valid.";
@@ -65,7 +66,7 @@ const errMsg = (e: unknown): string => {
   if (code.includes("unauthorized-domain")) return "This domain is not authorized for passwordless sign-in in Firebase.";
   if (code.includes("expired-action-code")) return "This access link has expired. Please request a new one.";
   if (code.includes("invalid-action-code")) return "This access link is invalid or has already been used.";
-  return (e as Error)?.message || "Something went wrong — please try again.";
+  return "Unable to complete authentication — please check your details and try again.";
 };
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -85,7 +86,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const value: AuthState = {
     user,
     loading,
-    isAdmin: !!user?.email && ADMIN_EMAILS.includes(user.email.toLowerCase()),
+    isAdmin: !!user?.email && (user.emailVerified || !firebaseReady) && ADMIN_EMAILS.includes(user.email.toLowerCase()),
     emailVerified: user?.emailVerified ?? false,
 
     signIn: async (email, pass) => {
@@ -140,7 +141,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       try {
         await sendPasswordResetEmail(auth!, email);
         return null;
-      } catch (e) { return errMsg(e); }
+      } catch (e) {
+        const code = (e as { code?: string })?.code ?? "";
+        if (code.includes("user-not-found")) return null;
+        return errMsg(e);
+      }
     },
 
     resendVerification: async () => {
@@ -184,7 +189,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } catch (e) { return errMsg(e); }
     },
 
-    signOut: async () => { if (auth) await fbSignOut(auth); },
+    signOut: async () => {
+      try {
+        localStorage.removeItem("sk_magic_link_email");
+        localStorage.removeItem("sk-fin-prefill");
+        sessionStorage.removeItem("sk_dismissed_call_ids");
+        sessionStorage.removeItem("sk_dismissed_meeting_alerts");
+        sessionStorage.removeItem("sk_analytics_session");
+      } catch { /* non-blocking */ }
+      if (auth) await fbSignOut(auth);
+    },
   };
 
   return <AuthCtx.Provider value={value}>{children}</AuthCtx.Provider>;

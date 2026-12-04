@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
-  listMessages,
+  subscribeMessages,
   postMessage,
   deleteMessage,
   uploadChatAttachment,
@@ -53,6 +53,7 @@ export function MessageThread({
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const [dragging, setDragging] = useState(false);
   const [zoomUrl, setZoomUrl] = useState<{ url: string; name: string } | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -67,18 +68,19 @@ export function MessageThread({
     }
   };
 
-  const reload = () => listMessages(orderId).then((msgs) => {
-    if (msgs.length > prevCount.current && prevCount.current > 0) {
-      playMessageNotificationSound();
-      triggerHapticFeedback(50);
-    }
-    prevCount.current = msgs.length;
-    setMessages(msgs);
-    markRead();
-  });
   useEffect(() => {
-    reload();
+    prevCount.current = 0;
     markRead();
+    const unsub = subscribeMessages(orderId, (msgs) => {
+      if (msgs.length > prevCount.current && prevCount.current > 0) {
+        playMessageNotificationSound();
+        triggerHapticFeedback(50);
+      }
+      prevCount.current = msgs.length;
+      setMessages(msgs);
+      markRead();
+    });
+    return () => unsub();
   }, [orderId]);
   useEffect(() => { bottomRef.current?.scrollIntoView({ block: "nearest" }); }, [messages.length, pendingFiles.length]);
 
@@ -166,7 +168,6 @@ export function MessageThread({
       await postMessage(orderId, from, t, author, attachments);
       setText("");
       setPendingFiles([]);
-      await reload();
       toast.success("Message sent");
     } catch (err) {
       console.error("Failed to post message:", err);
@@ -176,11 +177,10 @@ export function MessageThread({
   };
 
   const handleDelete = async (msgId: string) => {
-    if (!window.confirm("Delete this message and its attachments?")) return;
+    setConfirmDeleteId(null);
     setMessages((prev) => prev.filter((m) => m.id !== msgId));
-    toast.success("Message removed");
     await deleteMessage(orderId, msgId);
-    reload();
+    toast.success("Message removed");
   };
 
   return (
@@ -235,15 +235,34 @@ export function MessageThread({
                   {m.from === "studio" ? "🎨 SOCIAL KON10 STUDIO" : `👤 ${m.author || "Client"}`} · {m.createdAt ? new Date(m.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""}
                 </span>
                 {canDelete && (
-                  <button
-                    type="button"
-                    onClick={() => handleDelete(m.id)}
-                    className="opacity-0 group-hover:opacity-100 hover:text-red-500 font-meta text-[9px] text-[var(--muted)] transition-opacity px-1"
-                    title="Delete this message and attached files"
-                    aria-label="Delete message"
-                  >
-                    🗑 Delete
-                  </button>
+                  confirmDeleteId === m.id ? (
+                    <span className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(m.id)}
+                        className="font-meta text-[9px] text-red-500 font-bold hover:underline"
+                      >
+                        Confirm
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="font-meta text-[9px] text-[var(--muted)] hover:text-[var(--ink)]"
+                      >
+                        Cancel
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(m.id)}
+                      className="opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-red-500 font-meta text-[9px] text-[var(--muted)] transition-opacity px-1"
+                      title="Delete this message and attached files"
+                      aria-label="Delete message"
+                    >
+                      🗑 Delete
+                    </button>
+                  )
                 )}
               </div>
 

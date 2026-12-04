@@ -104,11 +104,29 @@ export function validateUploadMeta(name: string, size: number, claimedMime?: str
 export function sniffMatches(head: Uint8Array, rule: UploadRule): boolean {
   if (rule.textSniff) {
     const text = new TextDecoder("utf-8", { fatal: false }).decode(head.slice(0, 512));
-    return rule.textSniff.test(text.replace(/^\uFEFF/, "").trimStart()) || rule.textSniff.test(text);
+    const cleaned = text.replace(/^\uFEFF/, "").trimStart();
+    if (!(rule.textSniff.test(cleaned) || rule.textSniff.test(text))) return false;
+    // Reject obvious scriptable payloads in SVGs early
+    if (rule.ext === ".svg" && /(<\s*script\b|on[a-z]+\s*=|javascript:|<\s*foreignobject\b)/i.test(text)) {
+      return false;
+    }
+    return true;
   }
   if (!rule.signature) return true; // e.g. .txt
   const offset = rule.signatureOffset ?? 0;
-  return rule.signature.some((sig) => sig.every((b, i) => head[offset + i] === b));
+  const sigMatch = rule.signature.some((sig) => sig.every((b, i) => head[offset + i] === b));
+  if (!sigMatch) return false;
+
+  // Tightened container sub-checks so non-media RIFF / ISO-BMFF files cannot spoof images or video
+  if (rule.ext === ".webp") {
+    const webpFourCc = [0x57, 0x45, 0x42, 0x50]; // "WEBP" at offset 8
+    return webpFourCc.every((b, i) => head[8 + i] === b);
+  }
+  if (rule.ext === ".mp4" || rule.ext === ".mov") {
+    const ftyp = [0x66, 0x74, 0x79, 0x70]; // "ftyp" box at offset 4
+    return ftyp.every((b, i) => head[4 + i] === b);
+  }
+  return true;
 }
 
 /** Read the first N bytes of a File for sniffing. */

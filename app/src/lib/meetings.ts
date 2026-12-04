@@ -16,6 +16,7 @@ import {
   type Unsubscribe,
 } from "firebase/firestore";
 import { db, firebaseReady } from "./firebase";
+import { cryptoRandomFloat } from "./security";
 
 /* ------------------------------------------------------------------
    MEETINGS & COMMUNICATIONS DATA ENGINE (communication-meetings-v1)
@@ -464,6 +465,8 @@ export interface MeetingRecord {
   liveActionItems?: LiveActionItem[];
   // PRD Module 5: Screen Share Annotation Settings
   screenShareAnnotationSettings?: ScreenShareAnnotationSettings;
+  /** True while host is actively recording the session locally */
+  isRecording?: boolean;
   createdAt: string;
   updatedAt: string;
   startedAt?: string;
@@ -479,6 +482,7 @@ export interface CallHistoryRecord {
   recipientId: string;
   recipientName: string;
   recipientEmail: string;
+  recipientRole?: "studio" | "client";
   type: "voice" | "video";
   status: "ringing" | "accepted" | "declined" | "missed" | "busy" | "cancelled" | "completed";
   startedAt: string;
@@ -535,14 +539,14 @@ async function removeIdbItem(storeName: string, id: string): Promise<void> {
 
 export function generateRoomId(prefix = "sk"): string {
   const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
-  const seg1 = Array.from({ length: 3 }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
-  const seg2 = Array.from({ length: 4 }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
-  const seg3 = Array.from({ length: 3 }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
+  const seg1 = Array.from({ length: 3 }, () => chars[Math.floor(cryptoRandomFloat() * chars.length)]).join("");
+  const seg2 = Array.from({ length: 4 }, () => chars[Math.floor(cryptoRandomFloat() * chars.length)]).join("");
+  const seg3 = Array.from({ length: 3 }, () => chars[Math.floor(cryptoRandomFloat() * chars.length)]).join("");
   return `${prefix}-${seg1}-${seg2}-${seg3}`;
 }
 
 export function generatePasscode(): string {
-  return Math.floor(100000 + Math.random() * 900000).toString();
+  return Math.floor(100000 + cryptoRandomFloat() * 900000).toString();
 }
 
 /** Check whether current time is within the access window (30m before start to 30m after end). */
@@ -594,6 +598,159 @@ export function getAlphanumericRoomKey(input: string): string {
   return normalizeRoomCode(input).replace(/[^A-Z0-9]/gi, "").toUpperCase();
 }
 
+/* ---------------- Timezone, Participant & Call Counterparty Helpers ---------------- */
+
+/** Return YYYY-MM-DD in the user's local timezone (avoids UTC off-by-one evening drift). */
+export function getLocalDateString(date: Date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function getTzOffsetMs(utcMs: number, timeZone: string): number {
+  const dtf = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+  const parts = dtf.formatToParts(new Date(utcMs));
+  const map: Record<string, string> = {};
+  for (const p of parts) {
+    if (p.type !== "literal") map[p.type] = p.value;
+  }
+  const asUtc = Date.UTC(
+    Number(map.year),
+    Number(map.month) - 1,
+    Number(map.day),
+    Number(map.hour) % 24,
+    Number(map.minute),
+    Number(map.second)
+  );
+  return asUtc - utcMs;
+}
+
+/**
+ * Convert a wall-clock YYYY-MM-DD + HH:mm in an IANA time zone into an exact UTC ISO string.
+ * Uses Temporal.ZonedDateTime when available, falling back to a 2-pass Intl offset solver.
+ */
+export function wallTimeToUtcIso(dateStr: string, timeStr: string, timeZone: string): string {
+  const cleanTime = timeStr.length === 5 ? `${timeStr}:00` : timeStr;
+  try {
+    const TemporalApi = (globalThis as unknown as { Temporal?: any }).Temporal;
+    if (TemporalApi?.ZonedDateTime && timeZone) {
+      const zdt = TemporalApi.ZonedDateTime.from(`${dateStr}T${cleanTime}[${timeZone}]`, {
+        disambiguation: "compatible",
+      });
+      return zdt.toInstant().toString();
+    }
+  } catch {
+    // Fall back to Intl offset solver
+  }
+
+  try {
+    const [y, mo, d] = dateStr.split("-").map(Number);
+    const [hh, mm, ss = 0] = cleanTime.split(":").map(Number);
+    if (!y || !mo || !d || Number.isNaN(hh) || Number.isNaN(mm)) {
+      return new Date(`${dateStr}T${cleanTime}`).toISOString();
+    }
+    const utcGuess = Date.UTC(y, mo - 1, d, hh, mm, ss);
+    if (!timeZone) return new Date(utcGuess).toISOString();
+    const off1 = getTzOffsetMs(utcGuess, timeZone);
+    const off2 = getTzOffsetMs(utcGuess - off1, timeZone);
+    return new Date(utcGuess - off2).toISOString();
+  } catch {
+    return new Date(`${dateStr}T${cleanTime}`).toISOString();
+  }
+}
+
+/** Convert a UTC ISO timestamp back into wall-clock YYYY-MM-DD and HH:mm in the target IANA time zone. */
+export function utcIsoToWallDateTime(isoStr: string, timeZone: string): { date: string; time: string } {
+  const dt = new Date(isoStr);
+  if (Number.isNaN(dt.getTime())) {
+    return { date: getLocalDateString(), time: "14:00" };
+  }
+  try {
+    const dtf = new Intl.DateTimeFormat("en-CA", {
+      timeZone: timeZone || undefined,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
+    const parts = dtf.formatToParts(dt);
+    const map: Record<string, string> = {};
+    for (const p of parts) {
+      if (p.type !== "literal") map[p.type] = p.value;
+    }
+    const hr = String(Number(map.hour) % 24).padStart(2, "0");
+    return {
+      date: `${map.year}-${map.month}-${map.day}`,
+      time: `${hr}:${map.minute}`,
+    };
+  } catch {
+    const y = dt.getFullYear();
+    const mo = String(dt.getMonth() + 1).padStart(2, "0");
+    const da = String(dt.getDate()).padStart(2, "0");
+    const hr = String(dt.getHours()).padStart(2, "0");
+    const mi = String(dt.getMinutes()).padStart(2, "0");
+    return { date: `${y}-${mo}-${da}`, time: `${hr}:${mi}` };
+  }
+}
+
+/** Parse comma/semicolon-separated participant emails, deduplicating and flagging invalid tokens. */
+export function parseParticipantEmails(raw: string): { validEmails: string[]; invalidTokens: string[] } {
+  const emailRe = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  const seen = new Set<string>();
+  const validEmails: string[] = [];
+  const invalidTokens: string[] = [];
+
+  for (const token of (raw || "").split(/[,;\n]+/)) {
+    const trimmed = token.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (!emailRe.test(lower)) {
+      invalidTokens.push(trimmed);
+      continue;
+    }
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      validEmails.push(lower);
+    }
+  }
+  return { validEmails, invalidTokens };
+}
+
+/** Determine whether a call log is inbound (Client → Studio) and return the external counterparty. */
+export function resolveCallCounterparty(
+  call: CallHistoryRecord,
+  adminEmails: string[]
+): { isInbound: boolean; counterpartyName: string; counterpartyEmail: string } {
+  const adminSet = new Set(adminEmails.map((e) => e.toLowerCase().trim()).filter(Boolean));
+  const recEmail = (call.recipientEmail || "").toLowerCase().trim();
+  const isInbound =
+    call.recipientRole === "studio" ||
+    call.recipientId === "admin" ||
+    call.recipientId === "studio" ||
+    recEmail === "admin@socialkon10.pro" ||
+    adminSet.has(recEmail);
+
+  return {
+    isInbound,
+    counterpartyName: isInbound
+      ? call.callerName || call.callerEmail || "Client"
+      : call.recipientName || call.recipientEmail || "Client",
+    counterpartyEmail: isInbound ? call.callerEmail : call.recipientEmail,
+  };
+}
+
 /* ---------------- Meeting CRUD & Live Sync ---------------- */
 
 export async function createMeeting(
@@ -615,15 +772,10 @@ export async function createMeeting(
   });
 
   if (firebaseReady && db) {
-    try {
-      await setDoc(doc(db, "meetings", id), meeting);
-      if (alphaKey && alphaKey !== id) {
-        // Also save alphanumeric key alias so copy/paste variations match in 1 step!
-        await setDoc(doc(db, "meetings", alphaKey), meeting);
-      }
-    } catch (err) {
-      console.warn("Firestore createMeeting error, saving to IDB fallback:", err);
-      await setIdbItem(STORE_MEETINGS, meeting);
+    await setDoc(doc(db, "meetings", id), meeting);
+    if (alphaKey && alphaKey !== id) {
+      // Also save alphanumeric key alias so copy/paste variations match in 1 step!
+      await setDoc(doc(db, "meetings", alphaKey), meeting).catch(() => {});
     }
   } else {
     await setIdbItem(STORE_MEETINGS, meeting);
@@ -667,20 +819,16 @@ export async function updateMeeting(
   const payload = cleanFirestoreObject(rawPayload);
 
   if (firebaseReady && db) {
-    try {
-      const normalized = normalizeRoomCode(id);
-      const alphaKey = getAlphanumericRoomKey(id);
-      await setDoc(doc(db, "meetings", id), payload, { merge: true });
-      // Mirror into every known alias key so fuzzy lookups never serve stale data
-      for (const alias of [normalized, alphaKey]) {
-        if (alias && alias !== id) {
-          await setDoc(doc(db, "meetings", alias), payload, { merge: true }).catch(() => {});
-        }
+    const normalized = normalizeRoomCode(id);
+    const alphaKey = getAlphanumericRoomKey(id);
+    await setDoc(doc(db, "meetings", id), payload, { merge: true });
+    // Mirror into every known alias key so fuzzy lookups never serve stale data
+    for (const alias of [normalized, alphaKey]) {
+      if (alias && alias !== id) {
+        await setDoc(doc(db, "meetings", alias), payload, { merge: true }).catch(() => {});
       }
-      return;
-    } catch (err) {
-      console.warn("Firestore updateMeeting error:", err);
     }
+    return;
   }
 
   const items = await getIdbData<MeetingRecord>(STORE_MEETINGS);
@@ -690,16 +838,44 @@ export async function updateMeeting(
   }
 }
 
+const MEETING_SUBCOLLECTIONS = [
+  "chat",
+  "signals",
+  "reactions",
+  "laser",
+  "annotations",
+  "vanishing_strokes",
+  "codesign_cursors",
+  "screenshare_annotations",
+] as const;
+
 export async function deleteMeeting(id: string): Promise<void> {
   if (firebaseReady && db) {
-    try {
-      await deleteDoc(doc(db, "meetings", id));
-      const alphaKey = getAlphanumericRoomKey(id);
-      if (alphaKey && alphaKey !== id) {
-        await deleteDoc(doc(db, "meetings", alphaKey)).catch(() => {});
+    const firestore = db;
+    const alphaKey = getAlphanumericRoomKey(id);
+    const docKeys = Array.from(new Set([id, alphaKey].filter(Boolean)));
+
+    // Cascade-delete subcollections in batches so no orphaned rooms/chat/signals remain
+    for (const docKey of docKeys) {
+      for (const sub of MEETING_SUBCOLLECTIONS) {
+        try {
+          const snap = await getDocs(collection(firestore, "meetings", docKey, sub));
+          if (!snap.empty) {
+            for (let i = 0; i < snap.docs.length; i += 400) {
+              const batch = writeBatch(firestore);
+              snap.docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
+              await batch.commit();
+            }
+          }
+        } catch {
+          // Non-fatal if subcollection doesn't exist or read is skipped
+        }
       }
-    } catch (err) {
-      console.warn("Firestore deleteMeeting error:", err);
+    }
+
+    await deleteDoc(doc(firestore, "meetings", id));
+    if (alphaKey && alphaKey !== id) {
+      await deleteDoc(doc(firestore, "meetings", alphaKey)).catch(() => {});
     }
   }
   await removeIdbItem(STORE_MEETINGS, id);
@@ -708,13 +884,13 @@ export async function deleteMeeting(id: string): Promise<void> {
 /** Batch delete multiple meetings. */
 export async function deleteMeetings(ids: string[]): Promise<void> {
   if (!ids || ids.length === 0) return;
-  await Promise.allSettled(ids.map((id) => deleteMeeting(id)));
+  await Promise.all(ids.map((id) => deleteMeeting(id)));
 }
 
 /** Batch update statuses for multiple meetings. */
 export async function setMeetingsStatus(ids: string[], status: MeetingRecord["status"]): Promise<void> {
   if (!ids || ids.length === 0) return;
-  await Promise.allSettled(ids.map((id) => updateMeeting(id, { status })));
+  await Promise.all(ids.map((id) => updateMeeting(id, { status })));
 }
 
 /** Robust, unicode-tolerant, case-insensitive meeting lookup */
@@ -2244,20 +2420,79 @@ export async function recordCallHistory(
   data: Omit<CallHistoryRecord, "id">
 ): Promise<CallHistoryRecord> {
   const id = `call_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  const record: CallHistoryRecord = { ...data, id };
+  const record: CallHistoryRecord = cleanFirestoreObject({ ...data, id });
 
   if (firebaseReady && db) {
-    try {
-      await setDoc(doc(db, "call_history", id), record);
-    } catch (err) {
-      console.warn("Firestore recordCallHistory error:", err);
-      await setIdbItem(STORE_CALLS, record);
-    }
+    await setDoc(doc(db, "call_history", id), record);
   } else {
     await setIdbItem(STORE_CALLS, record);
   }
 
   return record;
+}
+
+export async function updateCallHistory(
+  id: string,
+  updates: Partial<CallHistoryRecord>
+): Promise<void> {
+  const payload = cleanFirestoreObject(updates);
+  if (firebaseReady && db) {
+    await setDoc(doc(db, "call_history", id), payload, { merge: true });
+    return;
+  }
+  const items = await getIdbData<CallHistoryRecord>(STORE_CALLS);
+  const target = items.find((c) => c.id === id);
+  if (target) {
+    await setIdbItem(STORE_CALLS, { ...target, ...payload });
+  }
+}
+
+export async function finishActiveCallsForRoom(
+  roomId: string,
+  terminalStatus: "completed" | "missed" | "cancelled" = "completed"
+): Promise<void> {
+  const normRoom = normalizeRoomCode(roomId);
+  if (!normRoom) return;
+  const now = new Date().toISOString();
+
+  if (firebaseReady && db) {
+    try {
+      const q = query(collection(db, "call_history"), where("sessionId", "==", normRoom));
+      const snap = await getDocs(q);
+      for (const d of snap.docs) {
+        const rec = d.data() as CallHistoryRecord;
+        if (rec.status !== "ringing" && rec.status !== "accepted") continue;
+        const nextStatus = rec.status === "ringing" && terminalStatus === "completed" ? "missed" : terminalStatus;
+        const startAnchor = rec.answeredAt || rec.startedAt;
+        const dur =
+          rec.status === "accepted" && startAnchor
+            ? Math.max(0, Math.round((Date.now() - new Date(startAnchor).getTime()) / 1000))
+            : 0;
+        await updateDoc(d.ref, {
+          status: nextStatus,
+          endedAt: now,
+          durationSeconds: dur,
+        }).catch(() => {});
+      }
+      return;
+    } catch (err) {
+      console.warn("finishActiveCallsForRoom notice:", err);
+      return;
+    }
+  }
+
+  const items = await getIdbData<CallHistoryRecord>(STORE_CALLS);
+  for (const rec of items) {
+    if (normalizeRoomCode(rec.sessionId) === normRoom && (rec.status === "ringing" || rec.status === "accepted")) {
+      const nextStatus = rec.status === "ringing" && terminalStatus === "completed" ? "missed" : terminalStatus;
+      const startAnchor = rec.answeredAt || rec.startedAt;
+      const dur =
+        rec.status === "accepted" && startAnchor
+          ? Math.max(0, Math.round((Date.now() - new Date(startAnchor).getTime()) / 1000))
+          : 0;
+      await setIdbItem(STORE_CALLS, { ...rec, status: nextStatus, endedAt: now, durationSeconds: dur });
+    }
+  }
 }
 
 export async function listCallHistory(): Promise<CallHistoryRecord[]> {
@@ -2275,14 +2510,40 @@ export async function listCallHistory(): Promise<CallHistoryRecord[]> {
   return items.sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
 }
 
+/** Real-time subscription to call_history ordered newest-first. */
+export function subscribeCallHistory(onUpdate: (calls: CallHistoryRecord[]) => void): Unsubscribe {
+  if (firebaseReady && db) {
+    const q = query(collection(db, "call_history"), orderBy("startedAt", "desc"));
+    return onSnapshot(
+      q,
+      (snap) => {
+        onUpdate(snap.docs.map((d) => d.data() as CallHistoryRecord));
+      },
+      (err) => {
+        console.warn("Call history subscribe notice:", err);
+        listCallHistory().then(onUpdate).catch(() => onUpdate([]));
+      }
+    );
+  }
+
+  let active = true;
+  const poll = async () => {
+    if (!active) return;
+    const items = await getIdbData<CallHistoryRecord>(STORE_CALLS);
+    onUpdate(items.sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()));
+  };
+  void poll();
+  const interval = setInterval(poll, 2000);
+  return () => {
+    active = false;
+    clearInterval(interval);
+  };
+}
+
 /** Delete a single call history record. */
 export async function deleteCallHistory(id: string): Promise<void> {
   if (firebaseReady && db) {
-    try {
-      await deleteDoc(doc(db, "call_history", id));
-    } catch (err) {
-      console.warn("Firestore deleteCallHistory error:", err);
-    }
+    await deleteDoc(doc(db, "call_history", id));
   }
   await removeIdbItem(STORE_CALLS, id);
 }
@@ -2290,7 +2551,7 @@ export async function deleteCallHistory(id: string): Promise<void> {
 /** Batch delete multiple call history records. */
 export async function deleteCalls(ids: string[]): Promise<void> {
   if (!ids || ids.length === 0) return;
-  await Promise.allSettled(ids.map((id) => deleteCallHistory(id)));
+  await Promise.all(ids.map((id) => deleteCallHistory(id)));
 }
 
 /* ---------------- User Presence ---------------- */
@@ -2324,37 +2585,129 @@ export function subscribeToUserPresence(
 
 /* ---------------- AI Meeting Intelligence Generator ---------------- */
 
+export interface MeetingIntelligenceContext {
+  description?: string;
+  participants?: MeetingParticipant[];
+  agendaItems?: AgendaItem[];
+  liveActionItems?: LiveActionItem[];
+  proofingNotes?: ProofingFeedbackNote[];
+  durationMinutes?: number;
+}
+
 export async function generateMeetingIntelligence(
   meetingId: string,
   title: string,
-  _notesOrChat?: string[]
+  notesOrChat?: string[],
+  context?: MeetingIntelligenceContext
 ): Promise<MeetingIntelligence> {
-  // Synthesize realistic structured intelligence from meeting context
-  const summary = `Productive design review & strategy session regarding "${title}". The client and studio aligned on creative deliverables, brand positioning, and release timeline.`;
-  
-  const keyPoints = [
-    `Reviewed latest concept drafts, brand palette selections, and typography options.`,
-    `Confirmed responsive layout requirements across mobile, tablet, and desktop viewports.`,
-    `Agreed on revision cadence and final deliverable package formats (.ai, .pdf, .svg).`,
-    `Approved production milestone timeline and kickoff schedule.`,
-  ];
+  const existing = context ? null : await getMeetingById(meetingId).catch(() => null);
+  const ctx: MeetingIntelligenceContext = context || {
+    description: existing?.description,
+    participants: existing?.participants,
+    agendaItems: existing?.agendaItems,
+    liveActionItems: existing?.liveActionItems,
+    proofingNotes: existing?.liveProofing?.feedbackNotes,
+    durationMinutes: existing?.durationMinutes,
+  };
 
-  const decisions = [
-    `Selected Primary Direction #1 with enhanced contrast and bold geometric styling.`,
-    `Approved 2-stage proofing process with revision sign-off in Client Portal.`,
-    `Authorized studio to proceed with high-resolution vector and asset rendering.`,
-  ];
+  const chatLines = (notesOrChat || []).map((l) => l.trim()).filter(Boolean);
+  const agendaItems = ctx.agendaItems || [];
+  const proofingNotes = ctx.proofingNotes || [];
+  const liveActions = (ctx.liveActionItems || []).filter((a) => a.approvalStatus !== "rejected");
+  const participantNames = (ctx.participants || [])
+    .map((p) => p.displayName || p.email)
+    .filter(Boolean);
 
-  const actionItems = [
-    { task: "Upload vector master files to Deliverables Vault", assignee: "Studio Designer", dueDate: "Within 48h" },
-    { task: "Review design proofs and submit final approval", assignee: "Client", dueDate: "By end of week" },
-    { task: "Issue final project invoice upon deliverable acceptance", assignee: "Admin / Accounts", dueDate: "Milestone completion" },
+  const summaryParts: string[] = [
+    `Session "${title}"${ctx.durationMinutes ? ` (${ctx.durationMinutes} min)` : ""}${
+      participantNames.length ? ` with ${participantNames.join(", ")}` : ""
+    }.`,
   ];
+  if (ctx.description?.trim()) {
+    summaryParts.push(`Scope: ${ctx.description.trim()}`);
+  }
+  summaryParts.push(
+    `Logged ${chatLines.length} chat message(s), ${agendaItems.length} agenda item(s), ${proofingNotes.length} proofing note(s), and ${liveActions.length} tracked action item(s).`
+  );
+  const summary = summaryParts.join(" ");
 
-  const followUpItems = [
-    `Schedule next milestone check-in call once initial vectors are posted.`,
-    `Share brand guideline documentation link via project chat.`,
-  ];
+  const keyPoints: string[] = [];
+  for (const item of agendaItems) {
+    keyPoints.push(`Agenda [${item.status}]: ${item.title}`);
+  }
+  for (const note of proofingNotes) {
+    keyPoints.push(
+      `Proofing (${note.approved ? "Approved" : "Feedback"} — ${note.senderName}): ${note.text}`
+    );
+  }
+  for (const line of chatLines) {
+    if (line.length > 15 && keyPoints.length < 10) {
+      keyPoints.push(line);
+    }
+  }
+  if (keyPoints.length === 0) {
+    keyPoints.push(
+      ctx.description?.trim()
+        ? `Session objective: ${ctx.description.trim()}`
+        : `Session "${title}" completed with no live chat or agenda annotations logged.`
+    );
+  }
+
+  const decisions: string[] = [];
+  for (const note of proofingNotes) {
+    if (note.approved) {
+      decisions.push(`Approved by ${note.senderName}: ${note.text}`);
+    }
+  }
+  for (const act of liveActions) {
+    if (act.approvalStatus === "approved") {
+      decisions.push(`Approved action: ${act.title}`);
+    }
+  }
+  const decisionPattern = /\b(agreed|approved|decided|confirmed|final|go with|locked in)\b/i;
+  for (const line of chatLines) {
+    if (decisionPattern.test(line)) {
+      decisions.push(line);
+    }
+  }
+  if (decisions.length === 0) {
+    decisions.push("No formal decisions were marked in chat, proofing, or action board during this session.");
+  }
+
+  const actionItems: { task: string; assignee?: string; dueDate?: string }[] = liveActions.map((act) => ({
+    task: act.title,
+    assignee: act.assigneeName || "Unassigned",
+    dueDate: act.dueAt || "TBD",
+  }));
+
+  const actionPattern = /\b(todo|action item|will send|follow up|next step)[\s:]/i;
+  for (const line of chatLines) {
+    if (actionPattern.test(line)) {
+      actionItems.push({ task: line, assignee: "Assigned in chat", dueDate: "TBD" });
+    }
+  }
+  if (actionItems.length === 0) {
+    actionItems.push({
+      task: "Review session notes and confirm next project milestone",
+      assignee: "Studio & Client",
+      dueDate: "TBD",
+    });
+  }
+
+  const followUpItems: string[] = [];
+  for (const item of agendaItems) {
+    if (item.status === "pending" || item.status === "skipped") {
+      followUpItems.push(`Carry over ${item.status} agenda topic: ${item.title}`);
+    }
+  }
+  for (const note of proofingNotes) {
+    if (!note.approved) {
+      followUpItems.push(`Address revision feedback from ${note.senderName}: ${note.text}`);
+    }
+  }
+  if (followUpItems.length === 0) {
+    followUpItems.push("Share meeting recap and next milestone link in project chat if applicable.");
+  }
 
   const intel: MeetingIntelligence = {
     summary,
@@ -2371,7 +2724,21 @@ export async function generateMeetingIntelligence(
 
 /* ---------------- Calendar .ICS Generator (Google, Apple, Outlook) ---------------- */
 
-export function downloadCalendarIcs(meeting: MeetingRecord): void {
+function escapeIcsText(val: string): string {
+  return (val || "")
+    .replace(/\\/g, "\\\\")
+    .replace(/\r?\n/g, "\\n")
+    .replace(/;/g, "\\;")
+    .replace(/,/g, "\\,");
+}
+
+function participantIcsStatus(status: ParticipantStatus): string {
+  if (status === "joined" || status === "admitted" || status === "accepted") return "ACCEPTED";
+  if (status === "declined") return "DECLINED";
+  return "NEEDS-ACTION";
+}
+
+export function buildCalendarIcsContent(meeting: MeetingRecord, origin = "https://socialkon10.pro"): string {
   const formatIcsDate = (isoStr: string) => {
     const d = new Date(isoStr);
     return d.toISOString().replace(/[-:]/g, "").split(".")[0] + "Z";
@@ -2379,28 +2746,41 @@ export function downloadCalendarIcs(meeting: MeetingRecord): void {
 
   const startStr = formatIcsDate(meeting.scheduledStart);
   const endStr = formatIcsDate(meeting.scheduledEnd);
-  const meetUrl = `${window.location.origin}/meet/${meeting.roomId}`;
+  const meetUrl = `${origin}/meet/${meeting.roomId}`;
+  const rawDescription = `${meeting.description || "Social Kon10 Studio Meeting"}\n\nJoin Link: ${meetUrl}${
+    meeting.passcode ? `\nPasscode: ${meeting.passcode}` : ""
+  }`;
 
-  const icsContent = [
+  return [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
     "PRODID:-//Social Kon10//Meetings & Communications//EN",
     "CALSCALE:GREGORIAN",
-    "METHOD:REQUEST",
+    "METHOD:PUBLISH",
     "BEGIN:VEVENT",
     `UID:${meeting.id}@socialkon10.pro`,
     `DTSTAMP:${formatIcsDate(new Date().toISOString())}`,
     `DTSTART:${startStr}`,
     `DTEND:${endStr}`,
-    `SUMMARY:${meeting.title}`,
-    `DESCRIPTION:${meeting.description || "Social Kon10 Studio Meeting"}\\n\\nJoin Link: ${meetUrl}${meeting.passcode ? `\\nPasscode: ${meeting.passcode}` : ""}`,
-    `LOCATION:${meetUrl}`,
+    `SUMMARY:${escapeIcsText(meeting.title)}`,
+    `DESCRIPTION:${escapeIcsText(rawDescription)}`,
+    `LOCATION:${escapeIcsText(meetUrl)}`,
     `STATUS:${meeting.status === "cancelled" ? "CANCELLED" : "CONFIRMED"}`,
-    `ORGANIZER;CN="${meeting.hostName}":mailto:${meeting.hostEmail}`,
-    ...meeting.participants.map((p) => `ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;CN="${p.displayName}":mailto:${p.email}`),
+    `ORGANIZER;CN="${escapeIcsText(meeting.hostName)}":mailto:${meeting.hostEmail}`,
+    ...(meeting.participants || []).map(
+      (p) =>
+        `ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=${participantIcsStatus(p.status)};CN="${escapeIcsText(
+          p.displayName
+        )}":mailto:${p.email}`
+    ),
     "END:VEVENT",
     "END:VCALENDAR",
   ].join("\r\n");
+}
+
+export function downloadCalendarIcs(meeting: MeetingRecord): void {
+  const origin = typeof window !== "undefined" ? window.location.origin : "https://socialkon10.pro";
+  const icsContent = buildCalendarIcsContent(meeting, origin);
 
   const blob = new Blob([icsContent], { type: "text/calendar;charset=utf-8" });
   const url = URL.createObjectURL(blob);
@@ -2415,6 +2795,30 @@ export function downloadCalendarIcs(meeting: MeetingRecord): void {
 
 /* ---------------- Meeting Sharing Helpers (Invite, WhatsApp, Email) ---------------- */
 
+export async function copyTextSafe(text: string): Promise<void> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall through to execCommand fallback
+    }
+  }
+  if (typeof document !== "undefined") {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    if (ok) return;
+  }
+  throw new Error("Clipboard access denied — please copy manually.");
+}
+
 export interface MeetingShareInfo {
   inviteUrl: string;
   roomId: string;
@@ -2424,29 +2828,39 @@ export interface MeetingShareInfo {
   copyRoomId: () => Promise<void>;
   copyPasscode: () => Promise<void>;
   copyFullInvitation: () => Promise<void>;
-  shareWhatsApp: () => void;
-  shareEmail: () => void;
+  shareWhatsApp: (phoneDigits?: string) => void;
+  shareEmail: (emails?: string[]) => void;
 }
 
 export function getMeetingShareDetails(meeting: MeetingRecord): MeetingShareInfo {
   const origin = typeof window !== "undefined" ? window.location.origin : "https://socialkon10.pro";
   const inviteUrl = `${origin}/meet/${meeting.roomId}`;
-  const dateStr = new Date(meeting.scheduledStart).toLocaleDateString(undefined, {
-    weekday: "long",
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  });
-  const timeStr = new Date(meeting.scheduledStart).toLocaleTimeString(undefined, {
-    hour: "numeric",
-    minute: "2-digit",
-  });
+  const tz = meeting.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone;
+  let dateStr: string;
+  let timeStr: string;
+  try {
+    dateStr = new Date(meeting.scheduledStart).toLocaleDateString(undefined, {
+      weekday: "long",
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+      timeZone: tz,
+    });
+    timeStr = new Date(meeting.scheduledStart).toLocaleTimeString(undefined, {
+      hour: "numeric",
+      minute: "2-digit",
+      timeZone: tz,
+    });
+  } catch {
+    dateStr = new Date(meeting.scheduledStart).toLocaleDateString();
+    timeStr = new Date(meeting.scheduledStart).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
 
   const fullText = [
     `🎥 You're invited to a Social Kon10 Studio Meeting!`,
     ``,
     `Topic: ${meeting.title}`,
-    `When: ${dateStr} at ${timeStr} (${meeting.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone})`,
+    `When: ${dateStr} at ${timeStr} (${tz})`,
     `Duration: ${meeting.durationMinutes} minutes`,
     ``,
     `🚀 Direct Join Link:`,
@@ -2464,34 +2878,23 @@ export function getMeetingShareDetails(meeting: MeetingRecord): MeetingShareInfo
     roomId: meeting.roomId,
     passcode: meeting.passcode,
     shortSummary: fullText,
-    copyInviteLink: async () => {
-      if (navigator.clipboard) {
-        await navigator.clipboard.writeText(inviteUrl);
-      }
-    },
-    copyRoomId: async () => {
-      if (navigator.clipboard) {
-        await navigator.clipboard.writeText(meeting.roomId);
-      }
-    },
+    copyInviteLink: () => copyTextSafe(inviteUrl),
+    copyRoomId: () => copyTextSafe(meeting.roomId),
     copyPasscode: async () => {
-      if (navigator.clipboard && meeting.passcode) {
-        await navigator.clipboard.writeText(meeting.passcode);
-      }
+      if (!meeting.passcode) throw new Error("No passcode set for this meeting.");
+      await copyTextSafe(meeting.passcode);
     },
-    copyFullInvitation: async () => {
-      if (navigator.clipboard) {
-        await navigator.clipboard.writeText(fullText);
-      }
-    },
-    shareWhatsApp: () => {
+    copyFullInvitation: () => copyTextSafe(fullText),
+    shareWhatsApp: (phoneDigits?: string) => {
       const encoded = encodeURIComponent(fullText);
-      window.open(`https://wa.me/?text=${encoded}`, "_blank");
+      const cleanDigits = (phoneDigits || "").replace(/\D/g, "");
+      window.open(`https://wa.me/${cleanDigits}?text=${encoded}`, "_blank", "noopener,noreferrer");
     },
-    shareEmail: () => {
+    shareEmail: (emails?: string[]) => {
+      const to = (emails || []).filter(Boolean).join(",");
       const subject = encodeURIComponent(`Meeting Invitation: ${meeting.title}`);
       const body = encodeURIComponent(fullText);
-      window.open(`mailto:?subject=${subject}&body=${body}`, "_blank");
+      window.location.href = `mailto:${to}?subject=${subject}&body=${body}`;
     },
   };
 }

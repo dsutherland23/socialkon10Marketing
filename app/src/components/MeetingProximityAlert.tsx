@@ -78,15 +78,24 @@ export function MeetingProximityAlert() {
         if (!m || !m.id) return false;
         if (m.status === "completed" || m.status === "cancelled" || m.status === "expired") return false;
         if (!isHostForMeeting(m)) return false;
-        return (m.participants || []).some((p) => p.status === "waiting");
+        return (m.participants || []).some((p) => p.status === "waiting" && p.role !== "host");
       });
+
+      const waitingKeyFor = (m: MeetingRecord) => {
+        const ids = (m.participants || [])
+          .filter((p) => p.status === "waiting" && p.role !== "host")
+          .map((p) => p.id)
+          .sort()
+          .join(",");
+        return `${m.id}_wait_${ids}`;
+      };
 
       if (waitingMeetings.length > 0 && !isInMeetingRoomRef.current) {
         const currentWaitingKeys = new Set<string>();
         const newlyKnocking: { meeting: MeetingRecord; names: string[] }[] = [];
 
         waitingMeetings.forEach((m) => {
-          const waitingList = (m.participants || []).filter((p) => p.status === "waiting");
+          const waitingList = (m.participants || []).filter((p) => p.status === "waiting" && p.role !== "host");
           const newNames: string[] = [];
           waitingList.forEach((p) => {
             const key = `${m.id}_${p.id}`;
@@ -142,14 +151,17 @@ export function MeetingProximityAlert() {
           }
         }
 
-        // Waiting room meetings bypass session dismissal so the host is always alerted
-        waitingMeetings.sort(
-          (a, b) =>
-            new Date(b.updatedAt || b.scheduledStart).getTime() -
-            new Date(a.updatedAt || a.scheduledStart).getTime()
-        );
-        setActiveMeeting(waitingMeetings[0]);
-        return;
+        const visibleWaitingMeetings = waitingMeetings
+          .filter((m) => !dismissed.has(waitingKeyFor(m)))
+          .sort(
+            (a, b) =>
+              new Date(b.updatedAt || b.scheduledStart).getTime() -
+              new Date(a.updatedAt || a.scheduledStart).getTime()
+          );
+        if (visibleWaitingMeetings.length > 0) {
+          setActiveMeeting(visibleWaitingMeetings[0]);
+          return;
+        }
       } else {
         alertedWaitingIds.current.clear();
       }
@@ -283,7 +295,7 @@ export function MeetingProximityAlert() {
 
   if (!activeMeeting || isInMeetingRoom) return null;
 
-  const waitingList = (activeMeeting.participants || []).filter((p) => p.status === "waiting");
+  const waitingList = (activeMeeting.participants || []).filter((p) => p.status === "waiting" && p.role !== "host");
   const isWaitingLobbyAlert = waitingList.length > 0;
   const isLive = activeMeeting.status === "live" || (secondsRemaining !== null && secondsRemaining <= 0);
 
@@ -301,7 +313,12 @@ export function MeetingProximityAlert() {
 
   const handleDismiss = () => {
     if (activeMeeting?.id) {
-      dismissMeetingAlert(activeMeeting.id);
+      if (waitingList.length > 0) {
+        const waitKey = `${activeMeeting.id}_wait_${waitingList.map((p) => p.id).sort().join(",")}`;
+        dismissMeetingAlert(waitKey);
+      } else {
+        dismissMeetingAlert(activeMeeting.id);
+      }
     }
     setActiveMeeting(null);
   };
@@ -394,17 +411,15 @@ export function MeetingProximityAlert() {
             </button>
           )}
 
-          {!isWaitingLobbyAlert && (
-            <button
-              type="button"
-              onClick={handleDismiss}
-              className="text-neutral-400 hover:text-white p-1.5 text-xs rounded hover:bg-neutral-800 transition-colors"
-              title="Dismiss reminder"
-              aria-label="Dismiss reminder"
-            >
-              ✕
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={handleDismiss}
+            className="text-neutral-400 hover:text-white p-1.5 text-xs rounded hover:bg-neutral-800 transition-colors"
+            title={isWaitingLobbyAlert ? "Snooze lobby alert" : "Dismiss reminder"}
+            aria-label={isWaitingLobbyAlert ? "Snooze lobby alert" : "Dismiss reminder"}
+          >
+            ✕
+          </button>
         </div>
       </div>
     </div>

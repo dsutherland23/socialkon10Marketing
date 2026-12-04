@@ -6,6 +6,8 @@ import {
 import { ref, uploadBytes, getDownloadURL, getBytes, deleteObject } from "firebase/storage";
 import type { User } from "firebase/auth";
 import { db, storage, firebaseReady } from "./firebase";
+import { sanitizeFileName, validateUploadFile } from "./uploads";
+import { cryptoRandomFloat } from "./security";
 import type { CartItem } from "./shop";
 import {
   TERMINAL_STATUSES,
@@ -333,8 +335,8 @@ export async function claimOrders(user: User): Promise<{ claimed: number; error?
     if (demoUpdated) await idbSet("sk-demo-orders", demoOrders);
   } catch {}
 
-  // 2. Claim Firestore orders
-  if (firebaseReady && db && user.email) {
+  // 2. Claim Firestore orders (verified email required to prevent unverified account hijacking)
+  if (firebaseReady && db && user.email && user.emailVerified) {
     try {
       const emailLower = user.email.toLowerCase();
       const docsToUpdate = new Map<string, any>();
@@ -386,7 +388,7 @@ export async function listMyOrders(user: User | null): Promise<OrderRecord[]> {
       console.warn("listMyOrders uid query error:", err);
     }
 
-    if (user.email) {
+    if (user.email && user.emailVerified) {
       try {
         const emailLower = user.email.toLowerCase();
         const qEmail = query(collection(db, "orders"), where("email", "==", user.email));
@@ -1108,7 +1110,7 @@ export async function logAudit(entry: Omit<AuditEntry, "at">): Promise<void> {
 
 /* ---------------- image uploads (portfolio CMS, PRD §59/§67) ---------------- */
 
-const IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp", "image/avif", "image/svg+xml"];
+const IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp", "image/avif"];
 const MAX_IMAGE_MB = 12;
 
 export async function storeLocalBinary(key: string, data: ArrayBuffer | Blob | Uint8Array): Promise<void> {
@@ -1153,8 +1155,8 @@ export async function getLocalBinary(key: string): Promise<ArrayBuffer | null> {
 
 /** Upload an image to Storage; returns persistent Data URL (demo mode) or Firebase URL. */
 export async function uploadImage(file: File, folder = "portfolio"): Promise<string> {
-  if (!IMAGE_TYPES.includes(file.type) && !file.name.match(/\.(jpe?g|png|webp|avif|svg)$/i)) {
-    throw new Error("Use JPG, PNG, WebP, AVIF or SVG.");
+  if (!IMAGE_TYPES.includes(file.type) && !file.name.match(/\.(jpe?g|png|webp|avif)$/i)) {
+    throw new Error("Use JPG, PNG, WebP, or AVIF.");
   }
   if (file.size > MAX_IMAGE_MB * 1024 * 1024) throw new Error(`Image must be under ${MAX_IMAGE_MB}MB.`);
   
@@ -1418,14 +1420,24 @@ async function compressImageForChat(file: File): Promise<string> {
 
 /** Upload a project chat attachment (logos, reference photos, copy docs, vectors). */
 export async function uploadChatAttachment(orderId: string, file: File): Promise<MessageAttachment> {
+  const check = await validateUploadFile(file);
+  if (!check.ok) {
+    throw new Error(check.error || "Unsupported file format.");
+  }
+
   const ext = file.name.split(".").pop()?.toLowerCase() || "";
-  const isImg = ["png", "jpg", "jpeg", "webp", "gif", "svg"].includes(ext) || file.type.startsWith("image/");
+  // Never classify SVGs as inline raster images (untreated SVGs can execute scripts)
+  const isImg =
+    (["png", "jpg", "jpeg", "webp", "gif"].includes(ext) ||
+      (file.type.startsWith("image/") && file.type !== "image/svg+xml")) &&
+    check.rule?.preview === "image";
   const isVector = ["ai", "eps", "psd", "svg", "cdr"].includes(ext);
   const isDoc = ["pdf", "doc", "docx", "txt", "rtf"].includes(ext);
   const type: MessageAttachment["type"] = isImg ? "image" : isVector ? "vector" : isDoc ? "document" : "other";
 
-  const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const safeName = sanitizeFileName(file.name);
   const path = `orders/${orderId}/chat/${Date.now()}-${safeName}`;
+  const contentType = check.rule?.mime[0] || file.type || "application/pdf";
 
   let url = "";
 
@@ -1433,7 +1445,7 @@ export async function uploadChatAttachment(orderId: string, file: File): Promise
   if (firebaseReady && storage) {
     try {
       const storageRef = ref(storage, path);
-      await uploadBytes(storageRef, file, { contentType: file.type || "application/octet-stream" });
+      await uploadBytes(storageRef, file, { contentType });
       url = await getDownloadURL(storageRef);
     } catch (storageErr) {
       console.warn("Storage upload rejected/unavailable (403), activating inline resilient fallback:", storageErr);
@@ -1448,7 +1460,7 @@ export async function uploadChatAttachment(orderId: string, file: File): Promise
       } else {
         const buffer = await file.arrayBuffer();
         await storeLocalBinary(path, buffer);
-        const blob = new Blob([buffer], { type: file.type || "application/octet-stream" });
+        const blob = new Blob([buffer], { type: contentType });
         url = URL.createObjectURL(blob);
       }
     } catch (e) {
@@ -1457,12 +1469,12 @@ export async function uploadChatAttachment(orderId: string, file: File): Promise
   }
 
   return {
-    id: `ATT-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    id: `ATT-${Date.now()}-${Math.floor(cryptoRandomFloat() * 1e6).toString(36)}`,
     name: file.name,
     url: url || "#",
     size: file.size,
     type,
-    mimeType: file.type,
+    mimeType: contentType,
   };
 }
 
@@ -1490,6 +1502,69 @@ export async function listMessages(orderId: string): Promise<MessageRecord[]> {
     console.warn("Error fetching remote messages, using local store:", err);
     return localList.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
+}
+
+/** Real-time subscriber for an order's project message thread. */
+export function subscribeMessages(orderId: string, onUpdate: (msgs: MessageRecord[]) => void): () => void {
+  let active = true;
+
+  const mergeWithLocal = async (remoteList: MessageRecord[]) => {
+    const localList = ((await idbGet<MessageRecord[]>("sk-demo-messages")) || []).filter(
+      (m) => m.orderId === orderId
+    );
+    const remoteIds = new Set(remoteList.map((r) => r.id));
+    return [...remoteList, ...localList.filter((l) => !remoteIds.has(l.id))].sort((a, b) =>
+      a.createdAt.localeCompare(b.createdAt)
+    );
+  };
+
+  if (firebaseReady && db) {
+    try {
+      const q = query(collection(db, "orders", orderId, "messages"), orderBy("createdAt", "asc"));
+      const unsub = onSnapshot(
+        q,
+        async (snap) => {
+          if (!active) return;
+          const remoteList = snap.docs.map((d) => ({
+            id: d.id,
+            ...d.data(),
+            createdAt: d.data().createdAt?.toDate?.()?.toISOString?.() ?? new Date().toISOString(),
+          })) as MessageRecord[];
+          const merged = await mergeWithLocal(remoteList);
+          if (active) onUpdate(merged);
+        },
+        async () => {
+          if (!active) return;
+          const fallback = await listMessages(orderId);
+          if (active) onUpdate(fallback);
+        }
+      );
+      const onLocalMsg = () => {
+        void listMessages(orderId).then((m) => { if (active) onUpdate(m); });
+      };
+      window.addEventListener("sk-message-received", onLocalMsg);
+      return () => {
+        active = false;
+        unsub();
+        window.removeEventListener("sk-message-received", onLocalMsg);
+      };
+    } catch {
+      // Fall through to local polling
+    }
+  }
+
+  const refresh = () => {
+    void listMessages(orderId).then((m) => { if (active) onUpdate(m); });
+  };
+  refresh();
+  const onLocalMsg = () => refresh();
+  window.addEventListener("sk-message-received", onLocalMsg);
+  const timer = setInterval(refresh, 3000);
+  return () => {
+    active = false;
+    window.removeEventListener("sk-message-received", onLocalMsg);
+    clearInterval(timer);
+  };
 }
 
 export async function postMessage(

@@ -52,6 +52,7 @@ import { MOCKUP_TEMPLATES, generateMockupDataUrl } from "../lib/mockup-generator
 import { parseCsvText, applyCsvRowToCanvas } from "../lib/bulk-merge";
 import { generateBarcodeSvg, svgToDataUrl } from "../lib/barcodes";
 import { exportFabricCanvasToPsdBlob, triggerPsdDownload } from "../lib/psd-export";
+import { sanitizeSvgMarkup } from "../lib/security";
 
 // Register Fabric class aliases so classRegistry handles Image / FabricImage interchangeably
 try {
@@ -5163,7 +5164,7 @@ export default function Editor() {
                                 onClick={() => insertGraphic(item)}
                               >
                                 <div className="w-14 h-14 flex items-center justify-center pointer-events-none"
-                                  dangerouslySetInnerHTML={{ __html: item.svg }} />
+                                  dangerouslySetInnerHTML={{ __html: sanitizeSvgMarkup(item.svg) }} />
                                 <span className="font-meta text-[8.5px] text-zinc-300 font-medium truncate w-full text-center">{item.name}</span>
                               </button>
                             ))}
@@ -5233,7 +5234,7 @@ export default function Editor() {
                         <button key={fr.id} className="s-list-btn flex-col !items-center gap-1.5 !p-2 bg-black/40 hover:bg-white/10 border border-white/5 rounded-lg"
                           title={fr.name} onClick={() => insertFrame(fr)}>
                           <div className="w-16 h-20 flex items-center justify-center pointer-events-none"
-                            dangerouslySetInnerHTML={{ __html: fr.previewSvg }} />
+                            dangerouslySetInnerHTML={{ __html: sanitizeSvgMarkup(fr.previewSvg) }} />
                           <span className="font-meta text-[8.5px] text-zinc-300 font-medium truncate w-full text-center">{fr.name}</span>
                         </button>
                       ))}

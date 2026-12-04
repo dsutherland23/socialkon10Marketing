@@ -20,12 +20,14 @@ export interface DocAccessGrant {
   expiresAtMs?: number;   // epoch ms — used by Firestore rules (numeric compare)
 }
 
+import { cryptoRandomFloat } from "./security";
+
 const ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
 
 /** Unguessable approval token (not derived from the quote number). */
-export function generateApprovalToken(rand: () => number = Math.random): string {
+export function generateApprovalToken(rand: () => number = cryptoRandomFloat): string {
   let s = "";
-  for (let i = 0; i < 28; i++) s += ALPHABET[Math.floor(rand() * ALPHABET.length)];
+  for (let i = 0; i < 28; i++) s += ALPHABET[Math.floor(rand() * ALPHABET.length) % ALPHABET.length];
   return `qt_${s}`;
 }
 

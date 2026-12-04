@@ -52,6 +52,7 @@ import {
   removeParticipant,
   setMeetingLock,
   endMeetingForAll,
+  finishActiveCallsForRoom,
   createBreakoutRoom,
   createMultipleBreakoutRooms,
   updateBreakoutRoom,
@@ -315,6 +316,10 @@ export default function MeetingRoom() {
   const [floatingReactions, setFloatingReactions] = useState<{ id: string; emoji: string; x: number; senderName?: string }[]>([]);
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
   const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [isRecordingLocal, setIsRecordingLocal] = useState(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const recordingAudioCtxRef = useRef<AudioContext | null>(null);
 
   // PRD Module 1 — Speaker Queue
   const [speakerQueueInvite, setSpeakerQueueInvite] = useState<SpeakerQueueEntry | null>(null);
@@ -833,18 +838,22 @@ export default function MeetingRoom() {
   }, []);
 
   // Mark "left" when the tab/window closes or navigates away — otherwise the
-  // participant record stays "joined" forever and haunts the people list.
+  // participant record stays "joined" (or "waiting") forever and haunts alerts.
   useEffect(() => {
     const onPageHide = () => {
       if (meeting && (phase === "in_meeting" || phase === "waiting_room")) {
-        updateParticipant(meeting.id, myParticipantId, {
+        void updateParticipant(meeting.id, myParticipantId, {
           status: "left",
           leftAt: new Date().toISOString(),
         });
       }
     };
     window.addEventListener("pagehide", onPageHide);
-    return () => window.removeEventListener("pagehide", onPageHide);
+    window.addEventListener("beforeunload", onPageHide);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("beforeunload", onPageHide);
+    };
   }, [meeting, phase, myParticipantId]);
 
   // 4. Initialize WebRTC Multi-Peer Mesh during Meeting
@@ -1843,6 +1852,13 @@ export default function MeetingRoom() {
     const activeLock = readTabLock();
     if (activeLock && Date.now() - activeLock.ts < 12000 && activeLock.sessionId !== sessionId && !tabLockHeldRef.current) {
       setTabConflict(true);
+      return;
+    }
+
+    // Enforce Require Authentication toggle when Firebase Auth is active
+    if (firebaseReady && meeting.authenticationRequired && !user && !isHost) {
+      toast.error("Sign-in is required to join this studio session.");
+      navigate(`/auth?redirect=${encodeURIComponent(window.location.pathname + window.location.search)}`);
       return;
     }
 
@@ -3694,12 +3710,119 @@ export default function MeetingRoom() {
     }
   };
 
+  const stopSessionRecording = () => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore stop errors
+      }
+    }
+    setIsRecordingLocal(false);
+    if (meeting?.isRecording) {
+      void updateMeeting(meeting.id, { isRecording: false }).catch(() => {});
+    }
+  };
+
+  const startSessionRecording = async () => {
+    if (!meeting || !isHost || !meeting.recordingEnabled) return;
+    if (typeof MediaRecorder === "undefined") {
+      toast.error("Session recording is not supported in this browser.");
+      return;
+    }
+
+    try {
+      const tracks: MediaStreamTrack[] = [];
+      const videoTrack = screenStream?.getVideoTracks()[0] || localStream?.getVideoTracks()[0];
+      if (videoTrack) tracks.push(videoTrack);
+
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const audioSources = [localStream, ...Array.from(remoteStreams.values())].filter(
+        (s): s is MediaStream => Boolean(s && s.getAudioTracks().length > 0)
+      );
+      if (AudioCtx && audioSources.length > 0) {
+        const ctx = new AudioCtx();
+        recordingAudioCtxRef.current = ctx;
+        const dest = ctx.createMediaStreamDestination();
+        audioSources.forEach((s) => {
+          try {
+            ctx.createMediaStreamSource(s).connect(dest);
+          } catch {
+            // ignore unmixable stream
+          }
+        });
+        dest.stream.getAudioTracks().forEach((t) => tracks.push(t));
+      } else {
+        const fallbackAudio = localStream?.getAudioTracks()[0];
+        if (fallbackAudio) tracks.push(fallbackAudio);
+      }
+
+      if (tracks.length === 0) {
+        toast.error("Enable your microphone, camera, or screen share before recording.");
+        return;
+      }
+
+      const combinedStream = new MediaStream(tracks);
+      const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp9,opus")
+        ? "video/webm;codecs=vp9,opus"
+        : MediaRecorder.isTypeSupported("video/webm")
+        ? "video/webm"
+        : "";
+      const recorder = mimeType
+        ? new MediaRecorder(combinedStream, { mimeType })
+        : new MediaRecorder(combinedStream);
+
+      recordedChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        const chunks = recordedChunksRef.current;
+        recordedChunksRef.current = [];
+        if (recordingAudioCtxRef.current) {
+          void recordingAudioCtxRef.current.close().catch(() => {});
+          recordingAudioCtxRef.current = null;
+        }
+        if (chunks.length > 0) {
+          const blob = new Blob(chunks, { type: mimeType || "video/webm" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `socialkon10-${meeting.roomId}-${Date.now()}.webm`;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          URL.revokeObjectURL(url);
+          toast.success("Session recording downloaded (.webm).");
+        }
+        setIsRecordingLocal(false);
+        void updateMeeting(meeting.id, { isRecording: false }).catch(() => {});
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start(1000);
+      setIsRecordingLocal(true);
+      await updateMeeting(meeting.id, { isRecording: true }).catch(() => {});
+      toast.success("Recording started — participants see the ● REC indicator.");
+    } catch (err) {
+      console.warn("Recording failed to start:", err);
+      toast.error("Could not start session recording.");
+    }
+  };
+
   const handleGenerateAiSummary = async () => {
     if (!meeting) return;
     setIsGeneratingAi(true);
     try {
       const messages = chatMessages.map((m) => `${m.senderName}: ${m.message}`);
-      await generateMeetingIntelligence(meeting.id, meeting.title, messages);
+      await generateMeetingIntelligence(meeting.id, meeting.title, messages, {
+        description: meeting.description,
+        participants: meeting.participants,
+        agendaItems: meeting.agendaItems,
+        liveActionItems: meeting.liveActionItems,
+        proofingNotes: meeting.liveProofing?.feedbackNotes,
+        durationMinutes: meeting.durationMinutes,
+      });
       toast.success("AI Meeting Summary & Decisions generated!");
     } catch {
       toast.error("Failed to generate AI summary.");
@@ -3709,11 +3832,15 @@ export default function MeetingRoom() {
   };
 
   const handleLeaveMeeting = async () => {
+    stopSessionRecording();
     if (meeting) {
       await updateParticipant(meeting.id, myParticipantId, {
         status: "left",
         leftAt: new Date().toISOString(),
-      });
+      }).catch(() => {});
+      if (isHost || activeParticipants.length <= 1) {
+        await finishActiveCallsForRoom(meeting.roomId, "completed").catch(() => {});
+      }
     }
     stopMediaStream(localStream);
     stopMediaStream(screenStream);
@@ -3730,7 +3857,9 @@ export default function MeetingRoom() {
     if (!meeting || !isHost) return;
     // Dangerous action — always confirm first (Zoom parity).
     if (!window.confirm("End this meeting for ALL participants? Everyone will be disconnected.")) return;
+    stopSessionRecording();
     await endMeetingForAll(meeting.id);
+    await finishActiveCallsForRoom(meeting.roomId, "completed").catch(() => {});
     stopMediaStream(localStream);
     stopMediaStream(screenStream);
     setPhase("ended");
@@ -4172,22 +4301,40 @@ export default function MeetingRoom() {
             </div>
 
             {/* Join Action Buttons */}
-            <div className="space-y-2 pt-2">
-              <button
-                onClick={() => handleJoinFromLobby(false)}
-                className="btn btn-dept w-full !py-3 font-display text-xs font-bold uppercase tracking-wider shadow-md"
-              >
-                {isHost ? "🚀 Start Meeting as Host" : "Join Meeting Room →"}
-              </button>
+            {firebaseReady && meeting.authenticationRequired && !user && !isHost ? (
+              <div className="p-3.5 rounded-xl border border-amber-500/40 bg-amber-500/10 space-y-2.5 text-center">
+                <p className="font-meta text-[10px] text-amber-500 font-bold uppercase">
+                  🔐 Authentication Required
+                </p>
+                <p className="text-[11px] text-[var(--muted)]">
+                  The host requires attendees to sign in before entering this meeting.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => navigate(`/auth?redirect=${encodeURIComponent(window.location.pathname + window.location.search)}`)}
+                  className="btn btn-dept w-full !py-2.5 font-display text-xs font-bold uppercase tracking-wider"
+                >
+                  🔐 Sign In to Join Session →
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-2 pt-2">
+                <button
+                  onClick={() => handleJoinFromLobby(false)}
+                  className="btn btn-dept w-full !py-3 font-display text-xs font-bold uppercase tracking-wider shadow-md"
+                >
+                  {isHost ? "🚀 Start Meeting as Host" : "Join Meeting Room →"}
+                </button>
 
-              <button
-                type="button"
-                onClick={() => handleJoinFromLobby(true)}
-                className="w-full font-meta text-[10px] uppercase font-bold py-2 border border-[var(--line)] rounded-lg bg-[var(--bg)] hover:border-[var(--dept)] transition-colors text-[var(--muted)] hover:text-[var(--ink)]"
-              >
-                🎧 Join with Audio Only / Listener Mode
-              </button>
-            </div>
+                <button
+                  type="button"
+                  onClick={() => handleJoinFromLobby(true)}
+                  className="w-full font-meta text-[10px] uppercase font-bold py-2 border border-[var(--line)] rounded-lg bg-[var(--bg)] hover:border-[var(--dept)] transition-colors text-[var(--muted)] hover:text-[var(--ink)]"
+                >
+                  🎧 Join with Audio Only / Listener Mode
+                </button>
+              </div>
+            )}
 
             {meeting.waitingRoomEnabled && !isHost && (
               <p className="font-meta text-[9px] text-[var(--muted)] text-center">
@@ -4213,7 +4360,11 @@ export default function MeetingRoom() {
             {!isHost && firebaseReady && !user && (
               <p className="font-meta text-[9.5px] text-[var(--muted)] text-center">
                 👑 Hosting this meeting?{" "}
-                <button type="button" onClick={() => navigate("/auth")} className="underline dept-accent font-bold">
+                <button
+                  type="button"
+                  onClick={() => navigate(`/auth?redirect=${encodeURIComponent(window.location.pathname + window.location.search)}`)}
+                  className="underline dept-accent font-bold"
+                >
                   Sign in for host controls
                 </button>
               </p>
@@ -4352,7 +4503,13 @@ export default function MeetingRoom() {
         </div>
 
         <button
-          onClick={() => { setPhase("lobby"); }}
+          onClick={async () => {
+            await updateParticipant(meeting.id, myParticipantId, {
+              status: "left",
+              leftAt: new Date().toISOString(),
+            }).catch(() => {});
+            setPhase("lobby");
+          }}
           className="font-meta text-[10px] text-[var(--muted)] hover:text-red-500 mt-6 underline"
         >
           Cancel and return to lobby
@@ -4381,7 +4538,11 @@ export default function MeetingRoom() {
         {!isHost && firebaseReady && !user && (
           <p className="font-meta text-[9.5px] text-[var(--muted)] mt-4">
             👑 Hosting this meeting?{" "}
-            <button type="button" onClick={() => navigate("/auth")} className="underline dept-accent font-bold">
+            <button
+              type="button"
+              onClick={() => navigate(`/auth?redirect=${encodeURIComponent(window.location.pathname + window.location.search)}`)}
+              className="underline dept-accent font-bold"
+            >
               Sign in to admit yourself &amp; guests
             </button>
           </p>
@@ -4640,6 +4801,14 @@ export default function MeetingRoom() {
           <span className="font-meta text-[9px] px-2 py-0.5 rounded bg-neutral-800 border border-neutral-700 text-neutral-400 hidden sm:inline shrink-0">
             {activeParticipants.length} Connected
           </span>
+          {(meeting.isRecording || isRecordingLocal) && (
+            <span
+              className="font-meta text-[9px] font-bold uppercase px-2 py-0.5 rounded-full bg-red-600/20 border border-red-500/60 text-red-400 flex items-center gap-1 shrink-0 animate-pulse"
+              title="Session recording is active"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-red-500" /> REC
+            </span>
+          )}
           {meeting.liveProofing?.active && (
             <button
               type="button"
@@ -10980,15 +11149,34 @@ export default function MeetingRoom() {
               <Palette className="w-4 h-4 text-cyan-400 shrink-0" strokeWidth={2} />
               <span>Deliverable Proof Canvas</span>
             </button>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => { setActiveDrawer("intelligence"); setShowMoreMenu(false); }}
-              className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-left text-xs text-neutral-200 hover:text-white hover:bg-neutral-800 transition-colors"
-            >
-              <Sparkles className="w-4 h-4 text-amber-400 shrink-0" strokeWidth={2} />
-              <span>AI Meeting Notes</span>
-            </button>
+            {meeting.aiSummaryEnabled !== false && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => { setActiveDrawer("intelligence"); setShowMoreMenu(false); }}
+                className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-left text-xs text-neutral-200 hover:text-white hover:bg-neutral-800 transition-colors"
+              >
+                <Sparkles className="w-4 h-4 text-amber-400 shrink-0" strokeWidth={2} />
+                <span>AI Meeting Notes</span>
+              </button>
+            )}
+            {isHost && meeting.recordingEnabled && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  if (isRecordingLocal) stopSessionRecording();
+                  else void startSessionRecording();
+                  setShowMoreMenu(false);
+                }}
+                className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-left text-xs transition-colors ${
+                  isRecordingLocal ? "text-red-400 bg-red-950/40 hover:bg-red-950/60" : "text-neutral-200 hover:text-white hover:bg-neutral-800"
+                }`}
+              >
+                <span className={`w-3 h-3 rounded-full shrink-0 ${isRecordingLocal ? "bg-red-500 animate-pulse" : "bg-red-500/70"}`} />
+                <span>{isRecordingLocal ? "Stop Recording (.webm)" : "Record Session (.webm)"}</span>
+              </button>
+            )}
             <button
               type="button"
               role="menuitem"
@@ -11213,17 +11401,41 @@ export default function MeetingRoom() {
               </button>
 
               {/* AI Meeting Intelligence */}
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveDrawer("intelligence");
-                  setShowMobileActionsSheet(false);
-                }}
-                className="p-3 rounded-2xl border border-neutral-800 bg-neutral-950/80 hover:border-neutral-700 text-white flex flex-col items-center justify-center gap-1.5 text-center transition-all"
-              >
-                <Sparkles className="w-5 h-5" strokeWidth={2} />
-                <span className="font-meta text-[9.5px] font-bold uppercase whitespace-nowrap">AI Notes</span>
-              </button>
+              {meeting.aiSummaryEnabled !== false && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveDrawer("intelligence");
+                    setShowMobileActionsSheet(false);
+                  }}
+                  className="p-3 rounded-2xl border border-neutral-800 bg-neutral-950/80 hover:border-neutral-700 text-white flex flex-col items-center justify-center gap-1.5 text-center transition-all"
+                >
+                  <Sparkles className="w-5 h-5" strokeWidth={2} />
+                  <span className="font-meta text-[9.5px] font-bold uppercase whitespace-nowrap">AI Notes</span>
+                </button>
+              )}
+
+              {/* Host Local Session Recording */}
+              {isHost && meeting.recordingEnabled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isRecordingLocal) stopSessionRecording();
+                    else void startSessionRecording();
+                    setShowMobileActionsSheet(false);
+                  }}
+                  className={`p-3 rounded-2xl border flex flex-col items-center justify-center gap-1.5 text-center transition-all ${
+                    isRecordingLocal
+                      ? "border-red-500/60 bg-red-950/40 text-red-300 animate-pulse"
+                      : "border-neutral-800 bg-neutral-950/80 hover:border-neutral-700 text-white"
+                  }`}
+                >
+                  <span className="text-lg leading-none">{isRecordingLocal ? "⏹" : "⏺"}</span>
+                  <span className="font-meta text-[9.5px] font-bold uppercase whitespace-nowrap">
+                    {isRecordingLocal ? "Stop Rec" : "Record"}
+                  </span>
+                </button>
+              )}
 
               {/* Audio & Video Device Settings */}
               <button

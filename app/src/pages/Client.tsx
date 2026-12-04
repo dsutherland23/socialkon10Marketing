@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { CONTACT, formatMoney, waLink } from "../lib/data";
 import { useDepartment } from "../lib/dept";
@@ -28,7 +28,7 @@ import { useCheckoutSettings } from "../lib/checkout";
 import { useMoney } from "../lib/money";
 import { useShop } from "../lib/shop";
 import { useContent } from "../lib/content";
-import { firebaseReady } from "../lib/firebase";
+import { firebaseReady, ADMIN_EMAILS } from "../lib/firebase";
 import { MessageThread } from "../components/messages";
 import { IntakeWizard } from "../components/IntakeWizard";
 import {
@@ -81,7 +81,7 @@ function SignIn() {
     const err = await resetPassword(email);
     setBusy(false);
     if (err) setError(err);
-    else setNotice(`Reset link sent to ${email} — check your inbox.`);
+    else setNotice("If an account exists for that email, a reset link has been sent — check your inbox.");
   };
 
   const go = async (fn: (e: string, p: string) => Promise<string | null>) => {
@@ -422,7 +422,7 @@ function LibraryCard({ ent, tpl, orders }: { ent: Entitlement; tpl: Template | u
     let active = true;
     const loadDesign = async () => {
       if (ent.orderId) {
-        const byOrder = await findDesignForOrder(ent.orderId);
+        const byOrder = await findDesignForOrder(ent.orderId, user?.uid);
         if (byOrder) return byOrder;
       }
       return await findDesignFor(user?.email ?? order?.email ?? "", tpl.slug, user?.uid);
@@ -1683,6 +1683,7 @@ function ProjectsWorkspace({ orders, onReload }: { orders: OrderRecord[]; onRelo
 }
 
 function ClientMeetingsHub({ userEmail, userAliases }: { userEmail: string; userAliases?: string[] }) {
+  const navigate = useNavigate();
   const [meetings, setMeetings] = useState<MeetingRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [callingStudio, setCallingStudio] = useState(false);
@@ -1718,6 +1719,9 @@ function ClientMeetingsHub({ userEmail, userAliases }: { userEmail: string; user
 
   const handleInstantCallStudio = async () => {
     setCallingStudio(true);
+    // Open tab synchronously inside user gesture to avoid popup blockers
+    const popup = window.open("about:blank", "_blank");
+    const studioEmail = ADMIN_EMAILS[0] || "socialkon10@gmail.com";
     try {
       const now = new Date().toISOString();
       const end = new Date(Date.now() + 60 * 60000).toISOString();
@@ -1728,7 +1732,7 @@ function ClientMeetingsHub({ userEmail, userAliases }: { userEmail: string; user
         description: "Client initiated instant video consultation.",
         hostId: "admin",
         hostName: "Social Kon10 Studio",
-        hostEmail: "admin@socialkon10.pro",
+        hostEmail: studioEmail,
         type: "instant_video_call",
         status: "live",
         scheduledStart: now,
@@ -1739,7 +1743,7 @@ function ClientMeetingsHub({ userEmail, userAliases }: { userEmail: string; user
         authenticationRequired: false,
         meetingLocked: false,
         allowGuests: true,
-        recordingEnabled: true,
+        recordingEnabled: false,
         transcriptionEnabled: true,
         aiSummaryEnabled: true,
         chatEnabled: true,
@@ -1751,10 +1755,10 @@ function ClientMeetingsHub({ userEmail, userAliases }: { userEmail: string; user
           {
             id: `p_admin_${Date.now()}`,
             meetingId: "",
-            email: "admin@socialkon10.pro",
+            email: studioEmail,
             displayName: "Social Kon10 Studio",
             role: "host",
-            status: "waiting",
+            status: "invited",
           },
           {
             id: `p_client_${Date.now()}`,
@@ -1767,24 +1771,30 @@ function ClientMeetingsHub({ userEmail, userAliases }: { userEmail: string; user
         ],
       });
 
-      // Record call history
+      // Record call history targeting studio
       await recordCallHistory({
         sessionId: meet.roomId,
         callerId: userEmail,
         callerName: userEmail.split("@")[0],
         callerEmail: userEmail,
-        recipientId: "admin",
+        recipientId: "studio",
         recipientName: "Social Kon10 Studio",
-        recipientEmail: "admin@socialkon10.pro",
+        recipientEmail: studioEmail,
+        recipientRole: "studio",
         type: "video",
         status: "ringing",
         startedAt: now,
         durationSeconds: 0,
       });
 
-      window.open(`/meet/${meet.roomId}`, "_blank");
+      if (popup && !popup.closed) {
+        popup.location.href = `/meet/${meet.roomId}`;
+      } else {
+        navigate(`/meet/${meet.roomId}`);
+      }
       reload();
     } catch (err) {
+      if (popup && !popup.closed) popup.close();
       console.error("Call error:", err);
       toast.error("Failed to connect to studio call.");
     } finally {

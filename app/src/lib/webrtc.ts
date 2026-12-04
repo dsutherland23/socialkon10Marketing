@@ -232,6 +232,45 @@ export function getRtcConfig(): RTCConfiguration {
 
 export const RTC_CONFIG: RTCConfiguration = getRtcConfig();
 
+let _cachedEphemeralIce: { config: RTCConfiguration; expiresAt: number } | null = null;
+
+/**
+ * Fetches short-lived ICE/TURN credentials from an optional server endpoint
+ * (VITE_TURN_TOKEN_ENDPOINT) before falling back to getRtcConfig().
+ * Recommended in production over long-lived client-side VITE_TURN_CREDENTIAL.
+ */
+export async function fetchEphemeralIceServers(): Promise<RTCConfiguration> {
+  const base = getRtcConfig();
+  try {
+    const endpoint = String((import.meta.env || {}).VITE_TURN_TOKEN_ENDPOINT || "").trim();
+    if (!endpoint) return base;
+    if (_cachedEphemeralIce && _cachedEphemeralIce.expiresAt > Date.now() + 60_000) {
+      return _cachedEphemeralIce.config;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    const res = await fetch(endpoint, { method: "POST", signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return base;
+    const data = await res.json();
+    const dynamicServers: RTCIceServer[] = Array.isArray(data?.iceServers)
+      ? data.iceServers
+      : data?.iceServers
+      ? [data.iceServers]
+      : [];
+    if (dynamicServers.length === 0) return base;
+    const config: RTCConfiguration = {
+      ...base,
+      iceServers: [...(base.iceServers ?? []).slice(0, 3), ...dynamicServers],
+    };
+    const ttlSec = typeof data?.ttl === "number" ? data.ttl : 1800;
+    _cachedEphemeralIce = { config, expiresAt: Date.now() + ttlSec * 1000 };
+    return config;
+  } catch {
+    return base;
+  }
+}
+
 /** Perfect-negotiation politeness rule (RFC 8860 style): the peer with the
  *  lexicographically larger id is "polite" and rolls back on offer collision.
  *  Pure & deterministic so both sides always agree without extra signaling. */
@@ -530,7 +569,8 @@ export class WebRTCMeshSession {
       return this.peers.get(remoteParticipantId)!;
     }
 
-    const pc = new RTCPeerConnection(getRtcConfig());
+    const rtcCfg = await fetchEphemeralIceServers();
+    const pc = new RTCPeerConnection(rtcCfg);
     this.peers.set(remoteParticipantId, pc);
     this.makingOffer.set(remoteParticipantId, false);
     this.ignoreOffer.set(remoteParticipantId, false);

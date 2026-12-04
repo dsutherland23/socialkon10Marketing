@@ -1,9 +1,9 @@
 import { useEffect, useState, useRef } from "react";
 import { useNavigate } from "react-router-dom";
-import { onSnapshot, collection, query, where, orderBy, doc, updateDoc } from "firebase/firestore";
-import { db, firebaseReady } from "../lib/firebase";
+import { onSnapshot, collection, query, where, doc, updateDoc } from "firebase/firestore";
+import { db, firebaseReady, ADMIN_EMAILS } from "../lib/firebase";
 import { useAuth } from "../lib/auth";
-import { type CallHistoryRecord } from "../lib/meetings";
+import { updateCallHistory, updateMeeting, type CallHistoryRecord } from "../lib/meetings";
 import { playIncomingCallRingtone } from "../lib/webrtc";
 
 /* ------------------------------------------------------------------
@@ -33,7 +33,7 @@ function markCallDismissed(callId: string) {
 }
 
 export function IncomingCallModal() {
-  const { user } = useAuth();
+  const { user, isAdmin } = useAuth();
   const navigate = useNavigate();
   const [activeCall, setActiveCall] = useState<CallHistoryRecord | null>(null);
   const autoDismissTimer = useRef<number | null>(null);
@@ -45,46 +45,60 @@ export function IncomingCallModal() {
     }
     const userEmail = user.email.toLowerCase();
 
-    // Listen for incoming ringing calls directed at the current user
+    // Listen for incoming ringing calls directed at the current user (or any studio inbox for admins)
+    // Uses single-field queries + client-side filtering/sorting to avoid composite index dependencies.
     if (firebaseReady && db) {
-      const q = query(
-        collection(db, "call_history"),
-        where("recipientEmail", "==", userEmail),
-        where("status", "==", "ringing"),
-        orderBy("startedAt", "desc")
-      );
+      const q = isAdmin
+        ? query(collection(db, "call_history"), where("status", "==", "ringing"))
+        : query(collection(db, "call_history"), where("recipientEmail", "==", userEmail));
 
       const unsub = onSnapshot(
         q,
         (snap) => {
-          if (!snap.empty) {
-            const call = snap.docs[0].data() as CallHistoryRecord;
-            const dismissed = getDismissedCalls();
-            if (call.id && dismissed.has(call.id)) {
-              setActiveCall(null);
-              return;
-            }
+          const dismissed = getDismissedCalls();
+          const now = Date.now();
+          const adminSet = new Set(ADMIN_EMAILS.map((e) => e.toLowerCase()));
 
-            // Only alert if call started less than 35 seconds ago and not in future
-            const callTime = new Date(call.startedAt).getTime();
-            const callAge = Date.now() - callTime;
-            if (!isNaN(callAge) && callAge >= 0 && callAge < 35000) {
-              setActiveCall(call);
-            } else {
-              setActiveCall(null);
-            }
-          } else {
-            setActiveCall(null);
-          }
+          const candidates = snap.docs
+            .map((d) => d.data() as CallHistoryRecord)
+            .filter((call) => {
+              if (!call || call.status !== "ringing") return false;
+              if (call.id && dismissed.has(call.id)) return false;
+              if (call.callerEmail?.toLowerCase() === userEmail) return false;
+
+              if (isAdmin) {
+                const recEmail = call.recipientEmail?.toLowerCase() || "";
+                const targetsStudio =
+                  call.recipientRole === "studio" ||
+                  call.recipientId === "studio" ||
+                  call.recipientId === "admin" ||
+                  recEmail === "admin@socialkon10.pro" ||
+                  adminSet.has(recEmail) ||
+                  recEmail === userEmail;
+                if (!targetsStudio) return false;
+              } else if (call.recipientEmail?.toLowerCase() !== userEmail) {
+                return false;
+              }
+
+              const callTime = new Date(call.startedAt).getTime();
+              const callAge = now - callTime;
+              return !isNaN(callAge) && callAge >= -5000 && callAge < 35000;
+            })
+            .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
+
+          setActiveCall(candidates[0] ?? null);
         },
-        () => setActiveCall(null)
+        (err) => {
+          console.warn("IncomingCallModal listener error:", err);
+          setActiveCall(null);
+        }
       );
 
       return () => unsub();
     }
-  }, [user?.email]);
+  }, [user?.email, isAdmin]);
 
-  // Auto-dismiss after 30 seconds of ringing if unanswered
+  // Auto-dismiss after 35 seconds of ringing if unanswered and mark missed
   useEffect(() => {
     if (!activeCall) {
       if (autoDismissTimer.current) {
@@ -101,6 +115,13 @@ export function IncomingCallModal() {
     autoDismissTimer.current = window.setTimeout(() => {
       if (activeCall?.id) {
         markCallDismissed(activeCall.id);
+        void updateCallHistory(activeCall.id, {
+          status: "missed",
+          endedAt: new Date().toISOString(),
+        }).catch(() => {});
+      }
+      if (activeCall?.sessionId) {
+        void updateMeeting(activeCall.sessionId, { status: "expired" }).catch(() => {});
       }
       setActiveCall(null);
     }, remainingMs);
@@ -149,6 +170,9 @@ export function IncomingCallModal() {
             endedAt: new Date().toISOString(),
           });
         } catch {}
+      }
+      if (activeCall.sessionId) {
+        void updateMeeting(activeCall.sessionId, { status: "cancelled" }).catch(() => {});
       }
     }
     setActiveCall(null);

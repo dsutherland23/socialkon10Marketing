@@ -548,6 +548,7 @@ function resolveClientGeo(): { code: string; name: string; flag: string; city: s
  */
 async function enrichSessionWithIpGeo(): Promise<void> {
   if (typeof window === "undefined" || !_sessionData) return;
+  if (!hasConsent("analytics")) return;
   // Local development: third-party geo endpoints are blocked by CORS on
   // localhost and would only spam the console — the TZ-guessed country is
   // good enough there.
@@ -658,13 +659,22 @@ function notifyAnalyticsUpdated(): void {
 
 export function getConsentPreferences(): ConsentPreferences {
   if (typeof window === "undefined") {
-    return { necessary: true, analytics: true, marketing: true, advertising: true, updated_at: now() };
+    return { necessary: true, analytics: false, marketing: false, advertising: false, updated_at: now() };
   }
   try {
     const raw = localStorage.getItem(CONSENT_KEY);
-    if (raw) return JSON.parse(raw);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<ConsentPreferences>;
+      return {
+        necessary: true,
+        analytics: Boolean(parsed.analytics),
+        marketing: Boolean(parsed.marketing),
+        advertising: Boolean(parsed.advertising),
+        updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : now(),
+      };
+    }
   } catch { /* fallback */ }
-  return { necessary: true, analytics: true, marketing: true, advertising: true, updated_at: now() };
+  return { necessary: true, analytics: false, marketing: false, advertising: false, updated_at: now() };
 }
 
 export function setConsentPreferences(prefs: Partial<ConsentPreferences>): void {
@@ -932,8 +942,18 @@ export function initTracking(): void {
   _initialized = true;
 
   const session = loadOrCreateSession();
-  void upsertSessionInFirestore(session);
-  void enrichSessionWithIpGeo();
+  if (hasConsent("analytics")) {
+    void upsertSessionInFirestore(session);
+    void enrichSessionWithIpGeo();
+  }
+
+  window.addEventListener("sk-consent-changed", () => {
+    if (hasConsent("analytics") && _sessionData) {
+      void upsertSessionInFirestore(_sessionData);
+      void enrichSessionWithIpGeo();
+      void flushQueue();
+    }
+  });
 
   setTimeout(() => {
     addEngagementPoints("session_over_120_seconds");

@@ -1,6 +1,6 @@
 import { addManaged, attachFiles, idbGet, idbSet, listManaged, postMessage, removeManaged, setOrderStatus, updateManaged } from "./backend";
 import { db, firebaseReady } from "./firebase";
-import { doc, onSnapshot } from "firebase/firestore";
+import { collection, doc, getDoc, getDocs, onSnapshot, query, where } from "firebase/firestore";
 
 /* ------------------------------------------------------------------
    KON10 EDITOR — DESIGN STORAGE (Editor PRD §26/§27, §51/§52)
@@ -63,6 +63,14 @@ export async function listAllCustomerDesigns(): Promise<CustomerDesign[]> {
 
 export async function getCustomerDesignById(id: string): Promise<CustomerDesign | null> {
   if (!id) return null;
+  if (firebaseReady && db) {
+    try {
+      const snap = await getDoc(doc(db, "customerDesigns", id));
+      return snap.exists() ? ({ id: snap.id, ...snap.data() } as CustomerDesign) : null;
+    } catch {
+      return null;
+    }
+  }
   const rows = await listManaged("customerDesigns");
   const match = (rows as unknown as CustomerDesign[]).find((d) => d.id === id);
   return match ?? null;
@@ -73,8 +81,21 @@ export async function findDesignFor(email: string, templateSlug: string, uid?: s
   return all.find((d) => d.templateSlug === templateSlug) ?? null;
 }
 
-export async function findDesignForOrder(orderId: string): Promise<CustomerDesign | null> {
+export async function findDesignForOrder(orderId: string, uid?: string | null): Promise<CustomerDesign | null> {
   if (!orderId) return null;
+  if (firebaseReady && db) {
+    try {
+      const q = uid
+        ? query(collection(db, "customerDesigns"), where("orderId", "==", orderId), where("uid", "==", uid))
+        : query(collection(db, "customerDesigns"), where("orderId", "==", orderId));
+      const snap = await getDocs(q);
+      if (snap.empty) return null;
+      const d = snap.docs[0];
+      return { id: d.id, ...d.data() } as CustomerDesign;
+    } catch {
+      return null;
+    }
+  }
   const rows = await listManaged("customerDesigns");
   const match = (rows as unknown as CustomerDesign[]).find((d) => d.orderId === orderId);
   return match ?? null;
@@ -84,18 +105,21 @@ export async function linkDesignToOrder(designId: string, orderId: string): Prom
   await updateManaged("customerDesigns", designId, { orderId });
 }
 
-/** Link any guest customer designs to the newly authenticated account. */
-export async function claimCustomerDesigns(user: { uid: string; email?: string | null }): Promise<void> {
-  if (!firebaseReady || !user.email) return;
+/** Link any guest customer designs to the newly authenticated, verified account. */
+export async function claimCustomerDesigns(user: { uid: string; email?: string | null; emailVerified?: boolean }): Promise<void> {
+  if (!firebaseReady || !db || !user.email || user.emailVerified === false) return;
   try {
     const emailLower = user.email.toLowerCase();
-    const rows = (await listManaged("customerDesigns")) as unknown as CustomerDesign[];
-    const guestRows = rows.filter(
-      (d) => (!d.uid || d.uid === null) && d.email && d.email.toLowerCase() === emailLower
-    );
-    if (guestRows.length > 0) {
+    const docsToClaim = new Map<string, { id: string }>();
+    const snapExact = await getDocs(query(collection(db, "customerDesigns"), where("email", "==", user.email), where("uid", "==", null)));
+    snapExact.docs.forEach((d) => docsToClaim.set(d.id, d));
+    if (emailLower !== user.email) {
+      const snapLower = await getDocs(query(collection(db, "customerDesigns"), where("email", "==", emailLower), where("uid", "==", null)));
+      snapLower.docs.forEach((d) => docsToClaim.set(d.id, d));
+    }
+    if (docsToClaim.size > 0) {
       await Promise.all(
-        guestRows.map((d) => updateManaged("customerDesigns", d.id, { uid: user.uid }))
+        Array.from(docsToClaim.values()).map((d) => updateManaged("customerDesigns", d.id, { uid: user.uid }))
       );
     }
   } catch (err) {

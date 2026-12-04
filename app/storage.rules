@@ -6,9 +6,13 @@ rules_version = '2';
 
 service firebase.storage {
   match /b/{bucket}/o {
-    function isAdmin() {
+    function verifiedEmail() {
       return request.auth != null
         && request.auth.token.email != null
+        && request.auth.token.email_verified == true;
+    }
+    function isAdmin() {
+      return verifiedEmail()
         && request.auth.token.email.lower() in ['socialkon10@gmail.com', 'maddcre8tive@gmail.com'];
     }
     // Cross-service: read the owning order document to authorize file access
@@ -17,17 +21,25 @@ service firebase.storage {
         && firestore.exists(/databases/(default)/documents/orders/$(orderId))
         && (
           firestore.get(/databases/(default)/documents/orders/$(orderId)).data.uid == request.auth.uid
-          || (request.auth.token.email != null
+          || (verifiedEmail()
               && firestore.get(/databases/(default)/documents/orders/$(orderId)).data.email is string
               && firestore.get(/databases/(default)/documents/orders/$(orderId)).data.email.lower() == request.auth.token.email.lower())
         );
     }
     function safeUpload(maxMb) {
       return request.resource.size < maxMb * 1024 * 1024
-        && request.resource.contentType.matches('image/(jpeg|png|webp|gif|svg\\+xml)|application/pdf|application/zip|application/x-zip-compressed|application/vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document|video/mp4|audio/mpeg|audio/mp4|application/octet-stream');
+        && request.resource.contentType.matches('image/(jpeg|png|webp|gif|tiff|vnd\\.adobe\\.photoshop)|application/(pdf|postscript|eps|zip|x-zip-compressed|x-photoshop|vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document)|video/(mp4|quicktime)|audio/(mpeg|mp4)|text/plain');
+    }
+    function safeImageUpload(maxMb) {
+      return request.resource.size < maxMb * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp|gif|avif)');
+    }
+    function safeJsonUpload(maxMb) {
+      return request.resource.size < maxMb * 1024 * 1024
+        && request.resource.contentType.matches('application/json.*');
     }
 
-    // Orders attachments: guests may upload during checkout (size + type limited);
+    // Orders attachments: guests may upload during checkout (size + safe type limited);
     // reading project files requires the order owner or an admin — customer
     // project files are never publicly readable.
     match /orders/{orderId}/{allPaths=**} {
@@ -35,48 +47,47 @@ service firebase.storage {
       allow read: if isAdmin() || ownsOrder(orderId);
     }
 
-    // Portfolio + CMS image uploads: admin writes, public reads
+    // Portfolio + CMS image uploads: admin writes safe raster images, public reads
     match /portfolio/{fileName} {
-      allow write: if isAdmin()
-        && request.resource.size < 15 * 1024 * 1024;
+      allow write: if isAdmin() && safeImageUpload(15);
       allow read: if true;
     }
 
-    // Template canvas JSON offloads (large canvasJson > 1MB stored here)
+    // Template canvas JSON offloads (large canvasJson > 500KB stored here as JSON)
     match /template-canvas/{allPaths=**} {
-      allow write: if request.resource.size < 25 * 1024 * 1024;
+      allow write: if isAdmin() || safeJsonUpload(10);
       allow read: if true;
     }
 
     // Template files & design assets (PAID digital goods): admin writes;
     // reads require sign-in so masters are never anonymously downloadable.
-    // (Full per-purchase signed URLs need a Cloud Function — see audit report.)
     match /template-files/{allPaths=**} {
       allow write: if isAdmin()
         && request.resource.size < 100 * 1024 * 1024;
       allow read: if isAdmin() || request.auth != null;
     }
 
-    // Template preview images: anyone can upload preview images
+    // Template preview images: admin-only writes of safe raster images, public reads
     match /template-previews/{allPaths=**} {
-      allow write: if request.resource.size < 25 * 1024 * 1024;
+      allow write: if isAdmin() && safeImageUpload(15);
       allow read: if true;
     }
 
-    // User uploads & customer assets
+    // User uploads & customer assets (no SVG/HTML/binary uploads; signed-in or admin read)
     match /userUploads/{allPaths=**} {
-      allow write: if request.resource.size < 25 * 1024 * 1024;
-      allow read: if true;
+      allow write: if safeUpload(25);
+      allow read: if isAdmin() || request.auth != null;
     }
 
-    // Customer saved design files
+    // Customer saved design files (safe raster image thumbnails or JSON canvas only)
     match /customerDesigns/{allPaths=**} {
-      allow write: if request.resource.size < 25 * 1024 * 1024;
-      allow read: if true;
+      allow write: if safeImageUpload(15) || safeJsonUpload(15);
+      allow read: if isAdmin() || request.auth != null;
     }
 
+    // Fail-closed default for any unexpected bucket path
     match /{allPaths=**} {
-      allow read: if true;
+      allow read: if false;
       allow write: if isAdmin();
     }
   }

@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams, Link } from "react-router-dom";
 import { useAuth } from "../lib/auth";
 import { useSEO } from "../lib/seo";
 import { firebaseReady } from "../lib/firebase";
+import { sanitizeInternalRedirect } from "../lib/security";
 import { PasswordEyeToggle } from "../components/PasswordEyeToggle";
 
 /* ------------------------------------------------------------------
@@ -36,7 +37,8 @@ const noticeCls = "text-[11px] text-cyan-400 mt-1";
 export default function AuthPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const mode = (searchParams.get("mode") ?? "signin") as Mode;
-  const redirectTo = searchParams.get("redirect") ?? "/client";
+  const rawRedirect = searchParams.get("redirect");
+  const redirectTo = sanitizeInternalRedirect(rawRedirect, "/client");
 
   const { user, loading, isAdmin, emailVerified, signIn, signUp, signInGoogle, resetPassword, resendVerification, signOut } = useAuth();
   const navigate = useNavigate();
@@ -54,12 +56,16 @@ export default function AuthPage() {
     description: "Access your client portal, track projects, manage your designs.",
   });
 
-  // Redirect if already signed in + verified (or admin)
+  // Redirect if already signed in + verified (verified admin when Firebase is active)
   useEffect(() => {
-    if (!loading && user && (emailVerified || isAdmin || !firebaseReady)) {
-      navigate(isAdmin ? "/admin" : redirectTo, { replace: true });
+    if (!loading && user && ((emailVerified && (!isAdmin || user.emailVerified)) || !firebaseReady)) {
+      const explicitRedirect = sanitizeInternalRedirect(
+        searchParams.get("redirect"),
+        isAdmin ? "/admin" : "/client"
+      );
+      navigate(rawRedirect ? explicitRedirect : (isAdmin ? "/admin" : "/client"), { replace: true });
     }
-  }, [user, loading, emailVerified, isAdmin, navigate, redirectTo]);
+  }, [user, loading, emailVerified, isAdmin, navigate, searchParams, rawRedirect]);
 
   const setMode = (m: Mode) => {
     setError(null); setNotice(null);
@@ -70,14 +76,17 @@ export default function AuthPage() {
     e.preventDefault();
     setError(null); setNotice(null);
     if (!email.trim()) { setError("Please enter your email."); return; }
-    if (mode !== "reset" && pass.length < 6) { setError("Password must be at least 6 characters."); return; }
+    if (mode !== "reset") {
+      const minLen = mode === "signup" ? 8 : 6;
+      if (pass.length < minLen) { setError(`Password must be at least ${minLen} characters.`); return; }
+    }
 
     setBusy(true);
     if (mode === "reset") {
       const err = await resetPassword(email);
       setBusy(false);
       if (err) setError(err);
-      else setNotice(`Password reset link sent to ${email} — check your inbox.`);
+      else setNotice("If an account exists for that email, a password reset link has been sent — check your inbox.");
       return;
     }
     const err = mode === "signin"
@@ -96,7 +105,7 @@ export default function AuthPage() {
   };
 
   // ── Verify email screen ──────────────────────────────────────────
-  if (mode === "verify" || (user && !emailVerified && !isAdmin && firebaseReady)) {
+  if (mode === "verify" || (user && !emailVerified && firebaseReady)) {
     return (
       <main className="min-h-screen flex items-center justify-center px-4 bg-[#08080c]">
         <div className="w-full max-w-md">
